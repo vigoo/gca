@@ -1,5 +1,6 @@
 import { Chat, LanguageModel } from "@effect/ai";
 import { Effect } from "effect";
+import { logDebug, logInfo, logWarning } from "./log";
 import { CodingToolkit } from "./tools";
 
 type ToolCall = { name: string; params: unknown; result: unknown };
@@ -19,17 +20,17 @@ export class Thread {
     this.id = id;
     this.repository = repository;
     this.branch = branch;
-    console.debug(`[Thread] Created thread ${id}`);
+    console.info(`[Thread] Created thread ${id}`);
   }
 
   private initSession() {
     return Effect.gen(this, function* () {
       if (this.chat) {
-        console.debug(`[Thread:${this.id}] Session already initialized`);
+        yield* logDebug(`[Thread:${this.id}] Session already initialized`);
         return;
       }
 
-      console.info(`[Thread:${this.id}] Initializing AI session`);
+      yield* logInfo(`[Thread:${this.id}] Initializing AI session`);
       this.chat = yield* Chat.fromPrompt([
         {
           role: "system",
@@ -40,7 +41,7 @@ export class Thread {
             `You are allowed to read and write this codebase.`,
         },
       ]);
-      console.info(`[Thread:${this.id}] AI session initialized`);
+      yield* logInfo(`[Thread:${this.id}] AI session initialized`);
     });
   }
 
@@ -50,7 +51,7 @@ export class Thread {
     return Effect.gen(this, function* () {
       yield* this.initSession();
 
-      console.info(
+      yield* logInfo(
         `[Thread:${this.id}] Sending prompt: ${prompt.substring(0, 100)}...`,
       );
       this.messages.push({ role: "user", content: prompt });
@@ -59,7 +60,7 @@ export class Thread {
       let currentPrompt: string | readonly any[] = prompt;
 
       for (let step = 0; step < MAX_STEPS; step++) {
-        console.debug(
+        yield* logDebug(
           `[Thread:${this.id}] generateText step ${step + 1}/${MAX_STEPS}`,
         );
         const response = yield* this.chat!.generateText({
@@ -68,10 +69,10 @@ export class Thread {
         });
 
         if (response.text.length > 0) {
-          console.info(
+          yield* logInfo(
             `[Thread:${this.id}] Got text response, length=${response.text.length}`,
           );
-          console.debug(
+          yield* logDebug(
             `[Thread:${this.id}] Response preview: ${response.text.substring(0, 200)}`,
           );
           this.messages.push({ role: "assistant", content: response.text });
@@ -79,7 +80,7 @@ export class Thread {
         }
 
         if (response.toolCalls.length === 0) {
-          console.info(
+          yield* logInfo(
             `[Thread:${this.id}] No text and no tool calls, finishing`,
           );
           this.messages.push({ role: "assistant", content: "" });
@@ -101,7 +102,7 @@ export class Thread {
         });
         this.messages.push({ role: "tool", toolCalls: toolCallEntries });
 
-        console.debug(
+        yield* logDebug(
           `[Thread:${this.id}] Tool calls executed: ${response.toolCalls.map((tc) => tc.name).join(", ")}; looping back to model`,
         );
         // History is accumulated by Chat — send empty prompt to let the model
@@ -109,7 +110,7 @@ export class Thread {
         currentPrompt = [];
       }
 
-      console.warn(`[Thread:${this.id}] Reached max steps without text`);
+      yield* logWarning(`[Thread:${this.id}] Reached max steps without text`);
       this.messages.push({ role: "assistant", content: "" });
       return "";
     });

@@ -22,6 +22,8 @@ secretDefaults:
   local:
     - path: ["openaiApiKey"]
       value: "{{ OPENAI_API_KEY }}"
+    - path: ["exaApiKey"]
+      value: "{{ EXA_API_KEY }}"
 
 components:
   gca-agents:ts-main:

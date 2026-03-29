@@ -6,8 +6,9 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import git from "isomorphic-git";
 import http from "isomorphic-git/http/web";
+import { logDebug, logInfo } from "./log";
 import { Thread } from "./thread";
-import { CodingToolkitLayer } from "./tools";
+import { makeCodingToolkitLayer } from "./tools";
 
 const REPO_DIR = "/";
 
@@ -15,8 +16,14 @@ class ThreadNotFound extends Data.TaggedError("ThreadNotFound")<{
   readonly threadId: string;
 }> {}
 
+class GitError extends Data.TaggedError("GitError")<{
+  readonly operation: string;
+  readonly cause: unknown;
+}> {}
+
 type CodingAgentConfig = {
   openaiApiKey: Secret<string>;
+  exaApiKey: Secret<string>;
 };
 
 @agent()
@@ -60,19 +67,20 @@ export class CodingAgent extends BaseAgent {
           return yield* new ThreadNotFound({ threadId: this.activeThreadId });
         }
         const apiKey = this.config.value.openaiApiKey.get();
-        console.info(
+        yield* logInfo(
           `[CodingAgent.sendPrompt] API key starts with: ${apiKey.substring(0, 10)}...`,
         );
-        console.info(
+        yield* logInfo(
           `[CodingAgent.sendPrompt] Sending prompt to thread ${this.activeThreadId}`,
         );
+        const exaKey = this.config.value.exaApiKey.get();
         const response = yield* thread
           .send(prompt)
           .pipe(
             Effect.provide(this.makeModelLayer(apiKey)),
-            Effect.provide(CodingToolkitLayer),
+            Effect.provide(makeCodingToolkitLayer(exaKey)),
           );
-        console.info(
+        yield* logInfo(
           `[CodingAgent.sendPrompt] Got response, length=${response.length}`,
         );
         return response;
@@ -81,12 +89,12 @@ export class CodingAgent extends BaseAgent {
   }
 
   async dump(): Promise<string> {
-    console.info("[CodingAgent.dump] Starting dump");
     return Effect.runPromise(
       Effect.gen(this, function* () {
+        yield* logInfo("[CodingAgent.dump] Starting dump");
         yield* this.initRepo();
         const tree = yield* this.buildTree();
-        console.info(
+        yield* logInfo(
           `[CodingAgent.dump] Dump complete, tree length=${tree.length}`,
         );
         return tree;
@@ -115,9 +123,13 @@ export class CodingAgent extends BaseAgent {
 
   private buildTree() {
     return Effect.gen(this, function* () {
-      console.info("[buildTree] Building file tree");
-      const files = this.listFilesRecursive(REPO_DIR, "");
-      console.info(`[buildTree] Found ${files.length} files/directories total`);
+      yield* logInfo("[buildTree] Building file tree");
+      const files = yield* Effect.sync(() =>
+        this.listFilesRecursive(REPO_DIR, ""),
+      );
+      yield* logInfo(
+        `[buildTree] Found ${files.length} files/directories total`,
+      );
 
       const lines: string[] = [];
       for (const file of files) {
@@ -127,7 +139,7 @@ export class CodingAgent extends BaseAgent {
         lines.push(`${indent}${name}`);
       }
 
-      console.debug("[buildTree] Tree construction complete");
+      yield* logDebug("[buildTree] Tree construction complete");
       return lines.join("\n");
     });
   }
@@ -135,11 +147,11 @@ export class CodingAgent extends BaseAgent {
   private initRepo() {
     return Effect.gen(this, function* () {
       if (this.repoInitialized) {
-        console.debug("[initRepo] Repository already initialized, skipping");
+        yield* logDebug("[initRepo] Repository already initialized, skipping");
         return;
       }
 
-      console.info(
+      yield* logInfo(
         `[initRepo] Cloning repository ${this.repository} into ${REPO_DIR}`,
       );
       yield* Effect.tryPromise({
@@ -152,32 +164,28 @@ export class CodingAgent extends BaseAgent {
             singleBranch: false,
             noCheckout: true,
           }),
-        catch: (error) => {
-          console.error(`[initRepo] Clone failed: ${error}`);
-          return error;
-        },
+        catch: (cause) =>
+          new GitError({ operation: "clone", cause }),
       });
-      console.info("[initRepo] Clone completed successfully");
+      yield* logInfo("[initRepo] Clone completed successfully");
 
-      console.debug("[initRepo] Listing local branches");
+      yield* logDebug("[initRepo] Listing local branches");
       const branches = yield* Effect.tryPromise({
         try: () => git.listBranches({ fs, dir: REPO_DIR }),
-        catch: (error) => {
-          console.error(`[initRepo] Listing local branches failed: ${error}`);
-          return error;
-        },
+        catch: (cause) =>
+          new GitError({ operation: "listBranches", cause }),
       });
-      console.debug(`[initRepo] Local branches: ${JSON.stringify(branches)}`);
+      yield* logDebug(
+        `[initRepo] Local branches: ${JSON.stringify(branches)}`,
+      );
 
-      console.debug("[initRepo] Listing remote branches");
+      yield* logDebug("[initRepo] Listing remote branches");
       const remoteBranches = yield* Effect.tryPromise({
         try: () => git.listBranches({ fs, dir: REPO_DIR, remote: "origin" }),
-        catch: (error) => {
-          console.error(`[initRepo] Listing remote branches failed: ${error}`);
-          return error;
-        },
+        catch: (cause) =>
+          new GitError({ operation: "listRemoteBranches", cause }),
       });
-      console.debug(
+      yield* logDebug(
         `[initRepo] Remote branches: ${JSON.stringify(remoteBranches)}`,
       );
 
@@ -185,46 +193,46 @@ export class CodingAgent extends BaseAgent {
         branches.includes(this.branch) || remoteBranches.includes(this.branch);
 
       if (branchExists) {
-        console.info(`[initRepo] Branch '${this.branch}' exists, checking out`);
+        yield* logInfo(
+          `[initRepo] Branch '${this.branch}' exists, checking out`,
+        );
         yield* Effect.tryPromise({
           try: () => git.checkout({ fs, dir: REPO_DIR, ref: this.branch }),
-          catch: (error) => {
-            console.error(`[initRepo] Checkout failed: ${error}`);
-            return error;
-          },
+          catch: (cause) =>
+            new GitError({ operation: "checkout", cause }),
         });
-        console.info(`[initRepo] Checked out branch '${this.branch}'`);
+        yield* logInfo(
+          `[initRepo] Checked out branch '${this.branch}'`,
+        );
       } else {
-        console.info(
+        yield* logInfo(
           `[initRepo] Branch '${this.branch}' does not exist, creating it`,
         );
         yield* Effect.tryPromise({
           try: () => git.branch({ fs, dir: REPO_DIR, ref: this.branch }),
-          catch: (error) => {
-            console.error(`[initRepo] Branch creation failed: ${error}`);
-            return error;
-          },
+          catch: (cause) =>
+            new GitError({ operation: "createBranch", cause }),
         });
-        console.info(
+        yield* logInfo(
           `[initRepo] Created branch '${this.branch}', checking out`,
         );
         yield* Effect.tryPromise({
           try: () => git.checkout({ fs, dir: REPO_DIR, ref: this.branch }),
-          catch: (error) => {
-            console.error(`[initRepo] Checkout of new branch failed: ${error}`);
-            return error;
-          },
+          catch: (cause) =>
+            new GitError({ operation: "checkoutNewBranch", cause }),
         });
-        console.info(`[initRepo] Checked out new branch '${this.branch}'`);
+        yield* logInfo(
+          `[initRepo] Checked out new branch '${this.branch}'`,
+        );
       }
 
       this.repoInitialized = true;
-      console.info("[initRepo] Repository initialization complete");
+      yield* logInfo("[initRepo] Repository initialization complete");
     });
   }
 
   private makeModelLayer(apiKey: string) {
-    return OpenAiLanguageModel.model("gpt-4o").pipe(
+    return OpenAiLanguageModel.model("gpt-5.4").pipe(
       Layer.provide(
         OpenAiClient.layer({
           apiKey: Redacted.make(apiKey),
