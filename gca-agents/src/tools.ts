@@ -4,6 +4,9 @@ import * as fsPromises from "node:fs/promises";
 import * as path from "node:path";
 import { logDebug } from "./log";
 import { runPipeline } from "./pipeline";
+import type { Thread } from "./thread";
+
+export type ThreadAccessor = (id: string) => Thread | undefined;
 
 // ---------------------------------------------------------------------------
 // Tool definitions
@@ -150,6 +153,40 @@ const RunPipeline = Tool.make("RunPipeline", {
   failureMode: "return" as const,
 });
 
+const GetThreadInfo = Tool.make("GetThreadInfo", {
+  description:
+    "Get information about a thread by its ID, including parent/handed-off threads. " +
+    "Returns the total message count, whether the thread is archived, and the archived summary if available. " +
+    "Use this to recall what was discussed in previous threads. " +
+    "Always use this tool first to understand a thread before reading its messages.",
+  parameters: {
+    threadId: Schema.String,
+  },
+  success: Schema.Struct({
+    messageCount: Schema.Number,
+    archived: Schema.Boolean,
+    summary: Schema.NullOr(Schema.String),
+  }),
+  failure: Schema.Struct({ message: Schema.String }),
+  failureMode: "return" as const,
+}).annotate(Tool.Readonly, true);
+
+const ReadThreadMessages = Tool.make("ReadThreadMessages", {
+  description:
+    "Read messages from a thread by ID within a given index range (0-based, max 50 messages per call). " +
+    "IMPORTANT: Only use this tool when the summary from GetThreadInfo is insufficient and you " +
+    "need to examine specific messages in detail. Reading full message history is expensive and " +
+    "fills up context quickly — prefer relying on the archived summary whenever possible.",
+  parameters: {
+    threadId: Schema.String,
+    startIndex: Schema.Number,
+    endIndex: Schema.Number,
+  },
+  success: Schema.String,
+  failure: Schema.Struct({ message: Schema.String }),
+  failureMode: "return" as const,
+}).annotate(Tool.Readonly, true);
+
 // ---------------------------------------------------------------------------
 // Toolkits
 // ---------------------------------------------------------------------------
@@ -161,6 +198,8 @@ export const CodingToolkit = Toolkit.make(
   ReplaceInFile,
   WebSearch,
   RunPipeline,
+  GetThreadInfo,
+  ReadThreadMessages,
 );
 
 export const ReadOnlyCodingToolkit = Toolkit.make(
@@ -168,6 +207,8 @@ export const ReadOnlyCodingToolkit = Toolkit.make(
   ReadFile,
   WebSearch,
   ReadOnlyRunPipeline,
+  GetThreadInfo,
+  ReadThreadMessages,
 );
 
 // ---------------------------------------------------------------------------
@@ -390,22 +431,58 @@ const handleRunPipeline = (readOnly: boolean) => (params: { command: string; cwd
     return result;
   });
 
+const handleGetThreadInfo = (threadAccessor: ThreadAccessor) => (params: { threadId: string }) =>
+  Effect.gen(function* () {
+    yield* logDebug(`[Tool:GetThreadInfo] threadId=${params.threadId}`);
+    const thread = threadAccessor(params.threadId);
+    if (!thread) {
+      return yield* Effect.fail({ message: `Thread not found: ${params.threadId}` });
+    }
+    return {
+      messageCount: thread.messageCount,
+      archived: thread.archived,
+      summary: thread.archivedSummary ?? null,
+    };
+  });
+
+const handleReadThreadMessages = (threadAccessor: ThreadAccessor) => (params: { threadId: string; startIndex: number; endIndex: number }) =>
+  Effect.gen(function* () {
+    yield* logDebug(`[Tool:ReadThreadMessages] threadId=${params.threadId}, range=[${params.startIndex}, ${params.endIndex})`);
+    const thread = threadAccessor(params.threadId);
+    if (!thread) {
+      return yield* Effect.fail({ message: `Thread not found: ${params.threadId}` });
+    }
+    const messages = thread.getMessages(params.startIndex, params.endIndex);
+    const serialized = messages.map((m) => {
+      if (m.role === "tool" && "toolCalls" in m) {
+        return `[tool] ${m.toolCalls.map((tc) => `${tc.name}(${JSON.stringify(tc.params)}) => ${JSON.stringify(tc.result)}`).join("; ")}`;
+      }
+      return `[${m.role}] ${(m as any).content ?? ""}`;
+    }).join("\n");
+    yield* logDebug(`[Tool:ReadThreadMessages] returned ${messages.length} messages`);
+    return serialized;
+  });
+
 // ---------------------------------------------------------------------------
 // Layer constructors
 // ---------------------------------------------------------------------------
 
-export const makeCodingToolkitLayer = (exaApiKey: string) => CodingToolkit.toLayer({
+export const makeCodingToolkitLayer = (exaApiKey: string, threadAccessor: ThreadAccessor) => CodingToolkit.toLayer({
   ListFiles: handleListFiles,
   ReadFile: handleReadFile,
   WriteFile: handleWriteFile,
   ReplaceInFile: handleReplaceInFile,
   WebSearch: handleWebSearch(exaApiKey),
   RunPipeline: handleRunPipeline(false),
+  GetThreadInfo: handleGetThreadInfo(threadAccessor),
+  ReadThreadMessages: handleReadThreadMessages(threadAccessor),
 });
 
-export const makeReadOnlyCodingToolkitLayer = (exaApiKey: string) => ReadOnlyCodingToolkit.toLayer({
+export const makeReadOnlyCodingToolkitLayer = (exaApiKey: string, threadAccessor: ThreadAccessor) => ReadOnlyCodingToolkit.toLayer({
   ListFiles: handleListFiles,
   ReadFile: handleReadFile,
   WebSearch: handleWebSearch(exaApiKey),
   RunPipeline: handleRunPipeline(true),
+  GetThreadInfo: handleGetThreadInfo(threadAccessor),
+  ReadThreadMessages: handleReadThreadMessages(threadAccessor),
 });

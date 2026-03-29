@@ -15,6 +15,9 @@ export class Thread {
   readonly branch: string;
   readonly readOnly: boolean;
   messages: Message[] = [];
+  archived: boolean = false;
+  archivedSummary: string | undefined;
+  handoffContext: string | undefined;
   private chat: Chat.Service | undefined;
 
   constructor(id: string, repository: string, branch: string, readOnly: boolean = false) {
@@ -25,6 +28,17 @@ export class Thread {
     console.info(`[Thread] Created thread ${id}, readOnly=${readOnly}`);
   }
 
+  get messageCount(): number {
+    return this.messages.length;
+  }
+
+  getMessages(startIndex: number, endIndex: number): Message[] {
+    const maxRange = 50;
+    const clampedEnd = Math.min(endIndex, startIndex + maxRange, this.messages.length);
+    const clampedStart = Math.max(0, startIndex);
+    return this.messages.slice(clampedStart, clampedEnd);
+  }
+
   private initSession() {
     return Effect.gen(this, function* () {
       if (this.chat) {
@@ -33,7 +47,7 @@ export class Thread {
       }
 
       yield* logInfo(`[Thread:${this.id}] Initializing AI session`);
-      const systemContent = this.readOnly
+      let systemContent = this.readOnly
         ? `You are a helpful coding assistant. ` +
           `You are working on ${this.repository}'s ${this.branch} branch ` +
           `which is checked out to the root (/) directory. ` +
@@ -42,6 +56,9 @@ export class Thread {
           `You are working on ${this.repository}'s ${this.branch} branch ` +
           `which is checked out to the root (/) directory. ` +
           `You are allowed to read and write this codebase.`;
+      if (this.handoffContext) {
+        systemContent += `\n\n${this.handoffContext}`;
+      }
       this.chat = yield* Chat.fromPrompt([
         {
           role: "system",

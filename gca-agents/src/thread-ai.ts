@@ -5,6 +5,7 @@ import {
   ReadOnlyCodingToolkit,
   makeCodingToolkitLayer,
   makeReadOnlyCodingToolkitLayer,
+  type ThreadAccessor,
 } from "./tools";
 
 export type ThreadStep = {
@@ -24,6 +25,9 @@ export class ThreadAi extends Context.Tag("ThreadAi")<
       chat: Chat.Service,
       prompt: Prompt.RawInput,
     ) => Effect.Effect<ThreadStep, AiError.AiError, LanguageModel.LanguageModel>;
+    readonly generateSummary: (
+      messages: ReadonlyArray<{ role: string; content?: string; toolCalls?: unknown[] }>,
+    ) => Effect.Effect<string, AiError.AiError, LanguageModel.LanguageModel>;
   }
 >() {}
 
@@ -41,21 +45,38 @@ function normalize(response: {
   };
 }
 
-export const makeThreadAiLayer = (exaApiKey: string, readOnly: boolean) =>
+export const makeThreadAiLayer = (exaApiKey: string, readOnly: boolean, threadAccessor: ThreadAccessor) =>
   Layer.succeed(ThreadAi, {
     generateStep: readOnly
       ? (chat, prompt) =>
           chat
             .generateText({ prompt, toolkit: ReadOnlyCodingToolkit })
             .pipe(
-              Effect.provide(makeReadOnlyCodingToolkitLayer(exaApiKey)),
+              Effect.provide(makeReadOnlyCodingToolkitLayer(exaApiKey, threadAccessor)),
               Effect.map(normalize),
             )
       : (chat, prompt) =>
           chat
             .generateText({ prompt, toolkit: CodingToolkit })
             .pipe(
-              Effect.provide(makeCodingToolkitLayer(exaApiKey)),
+              Effect.provide(makeCodingToolkitLayer(exaApiKey, threadAccessor)),
               Effect.map(normalize),
             ),
+    generateSummary: (messages) =>
+      Effect.gen(function* () {
+        const model = yield* LanguageModel.LanguageModel;
+        const serialized = messages.map((m) => {
+          if (m.role === "tool" && m.toolCalls) {
+            return `[tool] ${m.toolCalls.map((tc: any) => `${tc.name}(${JSON.stringify(tc.params)}) => ${JSON.stringify(tc.result)}`).join("; ")}`;
+          }
+          return `[${m.role}] ${m.content ?? ""}`;
+        }).join("\n");
+        const response = yield* model.generateText({
+          prompt: [
+            { role: "system", content: "Summarize the following coding assistant conversation concisely. Focus on what was discussed, what decisions were made, and what changes were applied. Keep it under 500 words." },
+            { role: "user", content: serialized },
+          ],
+        });
+        return response.text;
+      }),
   });

@@ -8,12 +8,26 @@ import git from "isomorphic-git";
 import http from "isomorphic-git/http/web";
 import { logDebug, logInfo } from "./log";
 import { Thread } from "./thread";
-import { makeThreadAiLayer } from "./thread-ai";
+import { ThreadAi, makeThreadAiLayer } from "./thread-ai";
 
 const REPO_DIR = "/";
 
+type ThreadInfo = {
+  id: string;
+  archived: boolean;
+  summary: string | undefined;
+};
+
 class ThreadNotFound extends Data.TaggedError("ThreadNotFound")<{
   readonly threadId: string;
+}> {}
+
+class ThreadArchived extends Data.TaggedError("ThreadArchived")<{
+  readonly threadId: string;
+}> {}
+
+class NoActiveThread extends Data.TaggedError("NoActiveThread")<{
+  readonly reason: string;
 }> {}
 
 class GitError extends Data.TaggedError("GitError")<{
@@ -74,16 +88,123 @@ export class CodingAgent extends BaseAgent {
           `[CodingAgent.sendPrompt] Sending prompt to thread ${this.activeThreadId}`,
         );
         const exaKey = this.config.value.exaApiKey.get();
+        const threadAccessor = (id: string) => this.threads.get(id);
         const response = yield* thread
           .send(prompt)
           .pipe(
             Effect.provide(this.makeModelLayer(apiKey)),
-            Effect.provide(makeThreadAiLayer(exaKey, this.readOnly)),
+            Effect.provide(makeThreadAiLayer(exaKey, this.readOnly, threadAccessor)),
           );
         yield* logInfo(
           `[CodingAgent.sendPrompt] Got response, length=${response.length}`,
         );
         return response;
+      }),
+    );
+  }
+
+  async listThreads(): Promise<ThreadInfo[]> {
+    const result: ThreadInfo[] = [];
+    for (const [id, thread] of this.threads) {
+      result.push({
+        id,
+        archived: thread.archived,
+        summary: thread.archivedSummary,
+      });
+    }
+    return result;
+  }
+
+  async activateThread(threadId: string): Promise<void> {
+    return Effect.runPromise(
+      Effect.gen(this, function* () {
+        const thread = this.threads.get(threadId);
+        if (!thread) {
+          return yield* new ThreadNotFound({ threadId });
+        }
+        if (thread.archived) {
+          return yield* new ThreadArchived({ threadId });
+        }
+        this.activeThreadId = threadId;
+        yield* logInfo(`[CodingAgent.activateThread] Activated thread ${threadId}`);
+      }),
+    );
+  }
+
+  async archiveThread(): Promise<string> {
+    return Effect.runPromise(
+      Effect.gen(this, function* () {
+        const thread = this.threads.get(this.activeThreadId);
+        if (!thread) {
+          return yield* new NoActiveThread({ reason: "No active thread" });
+        }
+
+        const apiKey = this.config.value.openaiApiKey.get();
+        const exaKey = this.config.value.exaApiKey.get();
+        const threadAccessor = (id: string) => this.threads.get(id);
+
+        yield* logInfo(`[CodingAgent.archiveThread] Archiving thread ${this.activeThreadId}`);
+
+        const summary = yield* Effect.gen(function* () {
+          const threadAi = yield* ThreadAi;
+          return yield* threadAi.generateSummary(thread.messages);
+        }).pipe(
+          Effect.provide(makeThreadAiLayer(exaKey, this.readOnly, threadAccessor)),
+          Effect.provide(this.makeModelLayer(apiKey)),
+        );
+
+        thread.archived = true;
+        thread.archivedSummary = summary;
+
+        const newThreadId = crypto.randomUUID();
+        const newThread = new Thread(newThreadId, this.repository, this.branch, this.readOnly);
+        this.threads.set(newThreadId, newThread);
+        this.activeThreadId = newThreadId;
+
+        yield* logInfo(`[CodingAgent.archiveThread] Archived thread, new active thread: ${newThreadId}`);
+        return summary;
+      }),
+    );
+  }
+
+  async handoff(goal: string): Promise<string> {
+    return Effect.runPromise(
+      Effect.gen(this, function* () {
+        const oldThreadId = this.activeThreadId;
+        const thread = this.threads.get(oldThreadId);
+        if (!thread) {
+          return yield* new NoActiveThread({ reason: "No active thread" });
+        }
+
+        const apiKey = this.config.value.openaiApiKey.get();
+        const exaKey = this.config.value.exaApiKey.get();
+        const threadAccessor = (id: string) => this.threads.get(id);
+
+        yield* logInfo(`[CodingAgent.handoff] Handing off from thread ${oldThreadId}`);
+
+        const summary = yield* Effect.gen(function* () {
+          const threadAi = yield* ThreadAi;
+          return yield* threadAi.generateSummary(thread.messages);
+        }).pipe(
+          Effect.provide(makeThreadAiLayer(exaKey, this.readOnly, threadAccessor)),
+          Effect.provide(this.makeModelLayer(apiKey)),
+        );
+
+        thread.archived = true;
+        thread.archivedSummary = summary;
+
+        const newThreadId = crypto.randomUUID();
+        const newThread = new Thread(newThreadId, this.repository, this.branch, this.readOnly);
+        newThread.handoffContext =
+          `This thread was handed off from parent thread ${oldThreadId}. ` +
+          `Parent thread summary: ${summary}\n\nGoal for this thread: ${goal}\n\n` +
+          `You can use the GetThreadInfo and ReadThreadMessages tools to inspect the parent thread's ` +
+          `messages if you need more detail than the summary provides.`;
+        this.threads.set(newThreadId, newThread);
+        this.activeThreadId = newThreadId;
+
+        yield* logInfo(`[CodingAgent.handoff] Created new thread ${newThreadId} from parent ${oldThreadId}`);
+        return newThreadId;
       }),
     );
   }
