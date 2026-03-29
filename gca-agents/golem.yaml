@@ -25,6 +25,10 @@ secretDefaults:
     - path: ["exaApiKey"]
       value: "{{ EXA_API_KEY }}"
 
+bridge:
+  rust:
+    agents: "*"
+
 components:
   gca-agents:ts-main:
     dir: ""

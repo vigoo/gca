@@ -1,0 +1,19 @@
+[package]
+name = "gca"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+ratatui = "0.30"
+crossterm = "0.28"
+clap = { version = "4", features = ["derive"] }
+tokio = { version = "1", features = ["full"] }
+anyhow = "1"
+tui-markdown = "0.3"
+golem-client = { git = "https://github.com/golemcloud/golem", branch = "main" }
+coding-agent-client = { path = "../gca-agents/golem-temp/bridge-sdk/rust/coding-agent-client" }
+
+[patch."https://github.com/golemcloud/golem"]
+golem-client = { path = "../../golem/golem-client" }
+golem-common = { path = "../../golem/golem-common" }
+golem-wasm = { path = "../../golem/golem-wasm" }
