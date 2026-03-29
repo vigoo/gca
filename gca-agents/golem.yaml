@@ -17,6 +17,12 @@ environments:
   cloud:
     server: cloud
     componentPresets: release
+
+secretDefaults:
+  local:
+    - path: ["openaiApiKey"]
+      value: "{{ OPENAI_API_KEY }}"
+
 components:
   gca-agents:ts-main:
     dir: ""
@@ -29,5 +35,3 @@ components:
     #     RENAMED_VAR_2: "{{ ENV_VAR_2 }}"
     #     COMPOSED_VAR_3: "{{ ENV_VAR_3 }}-{{ ENV_VAR_4}}"
     #
-    env:
-

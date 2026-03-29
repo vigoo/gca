@@ -2,6 +2,7 @@
   "name": "app",
   "dependencies": {
     "@effect/ai": "^0.35.0",
+    "@effect/ai-openai": "^0.39.0",
     "@golemcloud/golem-ts-sdk": "file:/home/vigoo/projects/golem/sdks/ts/packages/golem-ts-sdk",
     "effect": "^3.21.0",
     "isomorphic-git": "^1.37.4",
