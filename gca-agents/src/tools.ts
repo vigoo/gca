@@ -3,6 +3,7 @@ import { Effect, Schema } from "effect";
 import * as fsPromises from "node:fs/promises";
 import * as path from "node:path";
 import { logDebug } from "./log";
+import { runPipeline } from "./pipeline";
 
 // ---------------------------------------------------------------------------
 // Tool definitions
@@ -88,6 +89,37 @@ const WebSearch = Tool.make("WebSearch", {
   failureMode: "return" as const,
 }).annotate(Tool.Readonly, true);
 
+const RunPipeline = Tool.make("RunPipeline", {
+  description:
+    "Run a restricted shell-like linear pipeline. Only the listed commands are available, " +
+    "with a subset of their usual flags. This is NOT a full shell: no loops, no conditionals, " +
+    "no command separators (`;`, `&&`, `||`), no subshells, no env vars.\n" +
+    "Supported commands and flags:\n" +
+    "  grep [-r/-R, -n, -i, -v, -l, -c, -E, -H, -w] pattern [files...]\n" +
+    "  find [dir] [-name pattern] [-type f/d] [-maxdepth N]\n" +
+    "  sed [-i] [-e] 's/pattern/replacement/[flags]' [files...]\n" +
+    "  cat, head [-n N], tail [-n N], sort [-r, -n, -u], uniq [-i, -c, -d]\n" +
+    "  wc [-l, -w, -c], ls [-l, -a, -R], echo\n" +
+    "  xargs <command> [args...] (passes piped lines as additional args)\n" +
+    "  cp, mv, rm [-r/-f], mkdir [-p], touch, chmod, ln, pwd, cd\n" +
+    "Supports pipes `|`, output redirection `>` and `>>`, quotes, and globs.\n" +
+    "Note: grep uses JavaScript regex, not POSIX BRE. Use `grep -E \"a|b\"` for alternation, NOT `grep \"a\\|b\"`.\n" +
+    "Examples: `grep -rni \"TODO\" src/`, `find src -name \"*.ts\" | xargs grep \"import\"`, " +
+    "`sed -i \"s/foo/bar/g\" file.ts`, `cat file.ts | grep -E \"import|require\" | sort > imports.txt`.",
+  parameters: {
+    command: Schema.String,
+    cwd: Schema.NullOr(Schema.String),
+  },
+  success: Schema.Struct({
+    stdout: Schema.String,
+    stderr: Schema.String,
+    exitCode: Schema.Number,
+    truncated: Schema.Boolean,
+  }),
+  failure: Schema.Struct({ message: Schema.String }),
+  failureMode: "return" as const,
+});
+
 // ---------------------------------------------------------------------------
 // Toolkit + handler layer
 // ---------------------------------------------------------------------------
@@ -98,6 +130,7 @@ export const CodingToolkit = Toolkit.make(
   WriteFile,
   ReplaceInFile,
   WebSearch,
+  RunPipeline,
 );
 
 type ToolFailure = { readonly message: string };
@@ -294,6 +327,18 @@ export const makeCodingToolkitLayer = (exaApiKey: string) => CodingToolkit.toLay
 
       yield* logDebug(
         `[Tool:WebSearch] returned ${result.length} chars`,
+      );
+      return result;
+    }),
+
+  RunPipeline: (params) =>
+    Effect.gen(function* () {
+      yield* logDebug(
+        `[Tool:RunPipeline] command=${params.command}, cwd=${params.cwd}`,
+      );
+      const result = runPipeline(params.command, params.cwd ?? ".");
+      yield* logDebug(
+        `[Tool:RunPipeline] exitCode=${result.exitCode}, stdout=${result.stdout.length} chars, truncated=${result.truncated}`,
       );
       return result;
     }),

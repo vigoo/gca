@@ -6,6 +6,7 @@
     "@golemcloud/golem-ts-sdk": "file:/home/vigoo/projects/golem/sdks/ts/packages/golem-ts-sdk",
     "effect": "^3.21.0",
     "isomorphic-git": "^1.37.4",
+    "shell-quote": "^1.8.3",
     "shelljs": "^0.10.0"
   },
   "devDependencies": {
@@ -16,6 +17,8 @@
     "@rollup/plugin-node-resolve": "^16.0.1",
     "@rollup/plugin-typescript": "^12.1.4",
     "@types/node": "^24.3.1",
+    "@types/shell-quote": "^1.7.5",
+    "@types/shelljs": "^0.10.0",
     "rollup": "^4.50.1",
     "tslib": "^2.8.1",
     "typescript": "^5.9.2"
