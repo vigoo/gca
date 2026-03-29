@@ -89,6 +89,36 @@ const WebSearch = Tool.make("WebSearch", {
   failureMode: "return" as const,
 }).annotate(Tool.Readonly, true);
 
+const ReadOnlyRunPipeline = Tool.make("RunPipeline", {
+  description:
+    "Run a restricted shell-like read-only pipeline. Only the listed commands are available, " +
+    "with a subset of their usual flags. This is NOT a full shell: no loops, no conditionals, " +
+    "no command separators (`;`, `&&`, `||`), no subshells, no env vars.\n" +
+    "Supported commands and flags:\n" +
+    "  grep [-r/-R, -n, -i, -v, -l, -c, -E, -H, -w] pattern [files...]\n" +
+    "  find [dir] [-name pattern] [-type f/d] [-maxdepth N]\n" +
+    "  cat, head [-n N], tail [-n N], sort [-r, -n, -u], uniq [-i, -c, -d]\n" +
+    "  wc [-l, -w, -c], ls [-l, -a, -R], echo\n" +
+    "  xargs <command> [args...] (passes piped lines as additional args)\n" +
+    "  pwd\n" +
+    "Supports pipes `|`, quotes, and globs.\n" +
+    "Note: grep uses JavaScript regex, not POSIX BRE. Use `grep -E \"a|b\"` for alternation, NOT `grep \"a\\|b\"`.\n" +
+    "Examples: `grep -rni \"TODO\" src/`, `find src -name \"*.ts\" | xargs grep \"import\"`, " +
+    "`cat file.ts | grep -E \"import|require\" | sort`.",
+  parameters: {
+    command: Schema.String,
+    cwd: Schema.NullOr(Schema.String),
+  },
+  success: Schema.Struct({
+    stdout: Schema.String,
+    stderr: Schema.String,
+    exitCode: Schema.Number,
+    truncated: Schema.Boolean,
+  }),
+  failure: Schema.Struct({ message: Schema.String }),
+  failureMode: "return" as const,
+}).annotate(Tool.Readonly, true);
+
 const RunPipeline = Tool.make("RunPipeline", {
   description:
     "Run a restricted shell-like linear pipeline. Only the listed commands are available, " +
@@ -121,7 +151,7 @@ const RunPipeline = Tool.make("RunPipeline", {
 });
 
 // ---------------------------------------------------------------------------
-// Toolkit + handler layer
+// Toolkits
 // ---------------------------------------------------------------------------
 
 export const CodingToolkit = Toolkit.make(
@@ -132,6 +162,17 @@ export const CodingToolkit = Toolkit.make(
   WebSearch,
   RunPipeline,
 );
+
+export const ReadOnlyCodingToolkit = Toolkit.make(
+  ListFiles,
+  ReadFile,
+  WebSearch,
+  ReadOnlyRunPipeline,
+);
+
+// ---------------------------------------------------------------------------
+// Shared handler implementations
+// ---------------------------------------------------------------------------
 
 type ToolFailure = { readonly message: string };
 
@@ -162,184 +203,209 @@ const listFilesRecursive = (
     return result;
   });
 
-export const makeCodingToolkitLayer = (exaApiKey: string) => CodingToolkit.toLayer({
-  ListFiles: ({ directory, filter }) =>
-    Effect.gen(function* () {
-      yield* logDebug(
-        `[Tool:ListFiles] directory=${directory}, filter=${filter}`,
-      );
-      const entries = yield* listFilesRecursive(directory ?? ".", "", filter);
-      const result = entries.join("\n");
-      yield* logDebug(
-        `[Tool:ListFiles] returned ${entries.length} entries`,
-      );
-      return result;
-    }),
+const handleListFiles = ({ directory, filter }: { directory: string | null; filter: string | null }) =>
+  Effect.gen(function* () {
+    yield* logDebug(
+      `[Tool:ListFiles] directory=${directory}, filter=${filter}`,
+    );
+    const entries = yield* listFilesRecursive(directory ?? ".", "", filter);
+    const result = entries.join("\n");
+    yield* logDebug(
+      `[Tool:ListFiles] returned ${entries.length} entries`,
+    );
+    return result;
+  });
 
-  ReadFile: (params) =>
-    Effect.gen(function* () {
-      yield* logDebug(
-        `[Tool:ReadFile] path=${params.path}, startLine=${params.startLine}, endLine=${params.endLine}`,
-      );
-      const content = yield* Effect.tryPromise({
-        try: () => fsPromises.readFile(params.path, "utf8"),
-        catch: (e) => ({ message: String(e) }),
-      });
-      const result =
-        params.startLine !== null || params.endLine !== null
-          ? (() => {
-              const lines = content.split("\n");
-              const start = (params.startLine ?? 1) - 1;
-              const end = params.endLine ?? lines.length;
-              return lines.slice(start, end).join("\n");
-            })()
-          : content;
-      yield* logDebug(`[Tool:ReadFile] returned ${result.length} chars`);
-      return result;
-    }),
+const handleReadFile = (params: { path: string; startLine: number | null; endLine: number | null }) =>
+  Effect.gen(function* () {
+    yield* logDebug(
+      `[Tool:ReadFile] path=${params.path}, startLine=${params.startLine}, endLine=${params.endLine}`,
+    );
+    const content = yield* Effect.tryPromise({
+      try: () => fsPromises.readFile(params.path, "utf8"),
+      catch: (e) => ({ message: String(e) }),
+    });
+    const result =
+      params.startLine !== null || params.endLine !== null
+        ? (() => {
+            const lines = content.split("\n");
+            const start = (params.startLine ?? 1) - 1;
+            const end = params.endLine ?? lines.length;
+            return lines.slice(start, end).join("\n");
+          })()
+        : content;
+    yield* logDebug(`[Tool:ReadFile] returned ${result.length} chars`);
+    return result;
+  });
 
-  WriteFile: (params) =>
-    Effect.gen(function* () {
-      yield* logDebug(
-        `[Tool:WriteFile] path=${params.path}, content length=${params.content.length}`,
-      );
-      const dir = path.dirname(params.path);
-      yield* Effect.tryPromise({
-        try: () => fsPromises.access(dir),
-        catch: (e) => ({ message: String(e) }),
-      }).pipe(
-        Effect.catchAll(() =>
-          Effect.tryPromise({
-            try: () => fsPromises.mkdir(dir, { recursive: true }),
-            catch: (e) => ({ message: String(e) }),
-          }),
-        ),
-      );
-      yield* Effect.tryPromise({
-        try: () => fsPromises.writeFile(params.path, params.content, "utf8"),
-        catch: (e) => ({ message: String(e) }),
-      });
-      const result = { bytesWritten: Buffer.from(params.content).byteLength };
-      yield* logDebug(
-        `[Tool:WriteFile] wrote ${result.bytesWritten} bytes to ${params.path}`,
-      );
-      return result;
-    }),
-
-  ReplaceInFile: (params) =>
-    Effect.gen(function* () {
-      yield* logDebug(
-        `[Tool:ReplaceInFile] path=${params.path}, search=${params.search.substring(0, 50)}, startLine=${params.startLine}, endLine=${params.endLine}`,
-      );
-      const content = yield* Effect.tryPromise({
-        try: () => fsPromises.readFile(params.path, "utf8"),
-        catch: (e) => ({ message: String(e) }),
-      });
-      const lines = content.split("\n");
-      const start = (params.startLine ?? 1) - 1;
-      const end = params.endLine ?? lines.length;
-
-      const before = lines.slice(0, start);
-      const region = lines.slice(start, end);
-      const after = lines.slice(end);
-
-      const regionText = region.join("\n");
-      if (!regionText.includes(params.search)) {
-        yield* logDebug(
-          `[Tool:ReplaceInFile] 0 replacements in ${params.path}`,
-        );
-        return { replacements: 0 };
-      }
-      const updated = regionText.replace(params.search, params.replace);
-      const newContent = [
-        ...before,
-        ...updated.split("\n"),
-        ...after,
-      ].join("\n");
-      yield* Effect.tryPromise({
-        try: () => fsPromises.writeFile(params.path, newContent, "utf8"),
-        catch: (e) => ({ message: String(e) }),
-      });
-      yield* logDebug(
-        `[Tool:ReplaceInFile] 1 replacements in ${params.path}`,
-      );
-      return { replacements: 1 };
-    }),
-
-  WebSearch: (params) =>
-    Effect.gen(function* () {
-      yield* logDebug(
-        `[Tool:WebSearch] query=${params.query}, numResults=${params.numResults}`,
-      );
-      const body: Record<string, unknown> = {
-        query: params.query,
-        numResults: params.numResults ?? 5,
-        type: "auto",
-        contents: {
-          text: { maxCharacters: 3000 },
-        },
-      };
-      if (params.includeDomains) body.includeDomains = params.includeDomains;
-      if (params.excludeDomains) body.excludeDomains = params.excludeDomains;
-      if (params.startPublishedDate) body.startPublishedDate = params.startPublishedDate;
-      if (params.category) body.category = params.category;
-
-      const res = yield* Effect.tryPromise({
-        try: () =>
-          fetch("https://api.exa.ai/search", {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-              "x-api-key": exaApiKey,
-            },
-            body: JSON.stringify(body),
-          }),
-        catch: (e) => ({ message: String(e) }),
-      });
-
-      if (!res.ok) {
-        const text = yield* Effect.tryPromise({
-          try: () => res.text(),
+const handleWriteFile = (params: { path: string; content: string }) =>
+  Effect.gen(function* () {
+    yield* logDebug(
+      `[Tool:WriteFile] path=${params.path}, content length=${params.content.length}`,
+    );
+    const dir = path.dirname(params.path);
+    yield* Effect.tryPromise({
+      try: () => fsPromises.access(dir),
+      catch: (e) => ({ message: String(e) }),
+    }).pipe(
+      Effect.catchAll(() =>
+        Effect.tryPromise({
+          try: () => fsPromises.mkdir(dir, { recursive: true }),
           catch: (e) => ({ message: String(e) }),
-        });
-        return yield* Effect.fail({ message: `Exa API error ${res.status}: ${text}` });
-      }
+        }),
+      ),
+    );
+    yield* Effect.tryPromise({
+      try: () => fsPromises.writeFile(params.path, params.content, "utf8"),
+      catch: (e) => ({ message: String(e) }),
+    });
+    const result = { bytesWritten: Buffer.from(params.content).byteLength };
+    yield* logDebug(
+      `[Tool:WriteFile] wrote ${result.bytesWritten} bytes to ${params.path}`,
+    );
+    return result;
+  });
 
-      const data = yield* Effect.tryPromise({
-        try: () =>
-          res.json() as Promise<{
-            results: Array<{
-              title?: string;
-              url: string;
-              publishedDate?: string;
-              text?: string;
-            }>;
-          }>,
+const handleReplaceInFile = (params: { path: string; search: string; replace: string; startLine: number | null; endLine: number | null }) =>
+  Effect.gen(function* () {
+    yield* logDebug(
+      `[Tool:ReplaceInFile] path=${params.path}, search=${params.search.substring(0, 50)}, startLine=${params.startLine}, endLine=${params.endLine}`,
+    );
+    const content = yield* Effect.tryPromise({
+      try: () => fsPromises.readFile(params.path, "utf8"),
+      catch: (e) => ({ message: String(e) }),
+    });
+    const lines = content.split("\n");
+    const start = (params.startLine ?? 1) - 1;
+    const end = params.endLine ?? lines.length;
+
+    const before = lines.slice(0, start);
+    const region = lines.slice(start, end);
+    const after = lines.slice(end);
+
+    const regionText = region.join("\n");
+    if (!regionText.includes(params.search)) {
+      yield* logDebug(
+        `[Tool:ReplaceInFile] 0 replacements in ${params.path}`,
+      );
+      return { replacements: 0 };
+    }
+    const updated = regionText.replace(params.search, params.replace);
+    const newContent = [
+      ...before,
+      ...updated.split("\n"),
+      ...after,
+    ].join("\n");
+    yield* Effect.tryPromise({
+      try: () => fsPromises.writeFile(params.path, newContent, "utf8"),
+      catch: (e) => ({ message: String(e) }),
+    });
+    yield* logDebug(
+      `[Tool:ReplaceInFile] 1 replacements in ${params.path}`,
+    );
+    return { replacements: 1 };
+  });
+
+const handleWebSearch = (exaApiKey: string) => (params: {
+  query: string;
+  numResults: number | null;
+  includeDomains: readonly string[] | null;
+  excludeDomains: readonly string[] | null;
+  startPublishedDate: string | null;
+  category: "company" | "research paper" | "news" | "pdf" | "personal site" | null;
+}) =>
+  Effect.gen(function* () {
+    yield* logDebug(
+      `[Tool:WebSearch] query=${params.query}, numResults=${params.numResults}`,
+    );
+    const body: Record<string, unknown> = {
+      query: params.query,
+      numResults: params.numResults ?? 5,
+      type: "auto",
+      contents: {
+        text: { maxCharacters: 3000 },
+      },
+    };
+    if (params.includeDomains) body.includeDomains = params.includeDomains;
+    if (params.excludeDomains) body.excludeDomains = params.excludeDomains;
+    if (params.startPublishedDate) body.startPublishedDate = params.startPublishedDate;
+    if (params.category) body.category = params.category;
+
+    const res = yield* Effect.tryPromise({
+      try: () =>
+        fetch("https://api.exa.ai/search", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "x-api-key": exaApiKey,
+          },
+          body: JSON.stringify(body),
+        }),
+      catch: (e) => ({ message: String(e) }),
+    });
+
+    if (!res.ok) {
+      const text = yield* Effect.tryPromise({
+        try: () => res.text(),
         catch: (e) => ({ message: String(e) }),
       });
+      return yield* Effect.fail({ message: `Exa API error ${res.status}: ${text}` });
+    }
 
-      const result = data.results
-        .map(
-          (r) =>
-            `### ${r.title ?? "(no title)"}\nURL: ${r.url}${r.publishedDate ? `\nPublished: ${r.publishedDate}` : ""}${r.text ? `\n\n${r.text}` : ""}`,
-        )
-        .join("\n\n---\n\n");
+    const data = yield* Effect.tryPromise({
+      try: () =>
+        res.json() as Promise<{
+          results: Array<{
+            title?: string;
+            url: string;
+            publishedDate?: string;
+            text?: string;
+          }>;
+        }>,
+      catch: (e) => ({ message: String(e) }),
+    });
 
-      yield* logDebug(
-        `[Tool:WebSearch] returned ${result.length} chars`,
-      );
-      return result;
-    }),
+    const result = data.results
+      .map(
+        (r) =>
+          `### ${r.title ?? "(no title)"}\nURL: ${r.url}${r.publishedDate ? `\nPublished: ${r.publishedDate}` : ""}${r.text ? `\n\n${r.text}` : ""}`,
+      )
+      .join("\n\n---\n\n");
 
-  RunPipeline: (params) =>
-    Effect.gen(function* () {
-      yield* logDebug(
-        `[Tool:RunPipeline] command=${params.command}, cwd=${params.cwd}`,
-      );
-      const result = runPipeline(params.command, params.cwd ?? ".");
-      yield* logDebug(
-        `[Tool:RunPipeline] exitCode=${result.exitCode}, stdout=${result.stdout.length} chars, truncated=${result.truncated}`,
-      );
-      return result;
-    }),
+    yield* logDebug(
+      `[Tool:WebSearch] returned ${result.length} chars`,
+    );
+    return result;
+  });
+
+const handleRunPipeline = (readOnly: boolean) => (params: { command: string; cwd: string | null }) =>
+  Effect.gen(function* () {
+    yield* logDebug(
+      `[Tool:RunPipeline] command=${params.command}, cwd=${params.cwd}`,
+    );
+    const result = runPipeline(params.command, params.cwd ?? ".", 100000, readOnly);
+    yield* logDebug(
+      `[Tool:RunPipeline] exitCode=${result.exitCode}, stdout=${result.stdout.length} chars, truncated=${result.truncated}`,
+    );
+    return result;
+  });
+
+// ---------------------------------------------------------------------------
+// Layer constructors
+// ---------------------------------------------------------------------------
+
+export const makeCodingToolkitLayer = (exaApiKey: string) => CodingToolkit.toLayer({
+  ListFiles: handleListFiles,
+  ReadFile: handleReadFile,
+  WriteFile: handleWriteFile,
+  ReplaceInFile: handleReplaceInFile,
+  WebSearch: handleWebSearch(exaApiKey),
+  RunPipeline: handleRunPipeline(false),
+});
+
+export const makeReadOnlyCodingToolkitLayer = (exaApiKey: string) => ReadOnlyCodingToolkit.toLayer({
+  ListFiles: handleListFiles,
+  ReadFile: handleReadFile,
+  WebSearch: handleWebSearch(exaApiKey),
+  RunPipeline: handleRunPipeline(true),
 });

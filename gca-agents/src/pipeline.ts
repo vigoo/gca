@@ -12,6 +12,12 @@ const ALLOWED_COMMANDS = new Set([
   "pwd", "cd",
 ]);
 
+const READ_ONLY_ALLOWED_COMMANDS = new Set([
+  "cat", "grep", "head", "tail", "sort", "uniq",
+  "find", "ls", "echo", "wc", "xargs",
+  "pwd",
+]);
+
 const REDIRECT_OPS = new Set([">", ">>"]);
 
 const UNSUPPORTED_OPS = new Set([
@@ -60,7 +66,7 @@ function globMatch(pattern: string, name: string): boolean {
 type Redirect = { op: ">" | ">>"; file: string };
 type ParsedCommand = { stages: Stage[]; redirect?: Redirect };
 
-function parseCommand(command: string, cwd: string): ParsedCommand | { error: string } {
+function parseCommand(command: string, cwd: string, allowedCommands: Set<string> = ALLOWED_COMMANDS): ParsedCommand | { error: string } {
   const tokens = shellParse(command);
   const stages: Stage[] = [];
   let current: string[] = [];
@@ -101,9 +107,9 @@ function parseCommand(command: string, cwd: string): ParsedCommand | { error: st
   if (stages.length === 0) return { error: "Empty command" };
 
   for (const stage of stages) {
-    if (!ALLOWED_COMMANDS.has(stage.cmd)) {
+    if (!allowedCommands.has(stage.cmd)) {
       return {
-        error: `Command not allowed: ${stage.cmd}. Allowed commands: ${Array.from(ALLOWED_COMMANDS).join(", ")}`,
+        error: `Command not allowed: ${stage.cmd}. Allowed commands: ${Array.from(allowedCommands).join(", ")}`,
       };
     }
   }
@@ -519,10 +525,16 @@ export function runPipeline(
   command: string,
   cwd: string,
   maxOutputChars: number = 100000,
+  readOnly: boolean = false,
 ): { stdout: string; stderr: string; exitCode: number; truncated: boolean } {
-  const parsed = parseCommand(command, cwd);
+  const allowedCommands = readOnly ? READ_ONLY_ALLOWED_COMMANDS : ALLOWED_COMMANDS;
+  const parsed = parseCommand(command, cwd, allowedCommands);
   if ("error" in parsed) {
     return { stdout: "", stderr: parsed.error, exitCode: 2, truncated: false };
+  }
+
+  if (readOnly && parsed.redirect) {
+    return { stdout: "", stderr: "Output redirection is not allowed in read-only mode", exitCode: 2, truncated: false };
   }
 
   const prevDir = shell.pwd().toString();

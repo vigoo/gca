@@ -8,7 +8,7 @@ import git from "isomorphic-git";
 import http from "isomorphic-git/http/web";
 import { logDebug, logInfo } from "./log";
 import { Thread } from "./thread";
-import { makeCodingToolkitLayer } from "./tools";
+import { makeThreadAiLayer } from "./thread-ai";
 
 const REPO_DIR = "/";
 
@@ -48,7 +48,7 @@ export class CodingAgent extends BaseAgent {
     this.readOnly = this.phantomId() !== undefined;
 
     const threadId = crypto.randomUUID();
-    const thread = new Thread(threadId, repository, branch);
+    const thread = new Thread(threadId, repository, branch, this.readOnly);
     this.threads.set(threadId, thread);
     this.activeThreadId = threadId;
 
@@ -78,7 +78,7 @@ export class CodingAgent extends BaseAgent {
           .send(prompt)
           .pipe(
             Effect.provide(this.makeModelLayer(apiKey)),
-            Effect.provide(makeCodingToolkitLayer(exaKey)),
+            Effect.provide(makeThreadAiLayer(exaKey, this.readOnly)),
           );
         yield* logInfo(
           `[CodingAgent.sendPrompt] Got response, length=${response.length}`,

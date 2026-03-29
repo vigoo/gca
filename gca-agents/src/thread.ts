@@ -1,7 +1,7 @@
-import { Chat, LanguageModel } from "@effect/ai";
+import { Chat, Prompt } from "@effect/ai";
 import { Effect } from "effect";
 import { logDebug, logInfo, logWarning } from "./log";
-import { CodingToolkit } from "./tools";
+import { ThreadAi } from "./thread-ai";
 
 type ToolCall = { name: string; params: unknown; result: unknown };
 type Message =
@@ -13,14 +13,16 @@ export class Thread {
   readonly id: string;
   readonly repository: string;
   readonly branch: string;
+  readonly readOnly: boolean;
   messages: Message[] = [];
   private chat: Chat.Service | undefined;
 
-  constructor(id: string, repository: string, branch: string) {
+  constructor(id: string, repository: string, branch: string, readOnly: boolean = false) {
     this.id = id;
     this.repository = repository;
     this.branch = branch;
-    console.info(`[Thread] Created thread ${id}`);
+    this.readOnly = readOnly;
+    console.info(`[Thread] Created thread ${id}, readOnly=${readOnly}`);
   }
 
   private initSession() {
@@ -31,14 +33,19 @@ export class Thread {
       }
 
       yield* logInfo(`[Thread:${this.id}] Initializing AI session`);
+      const systemContent = this.readOnly
+        ? `You are a helpful coding assistant. ` +
+          `You are working on ${this.repository}'s ${this.branch} branch ` +
+          `which is checked out to the root (/) directory. ` +
+          `You are in read-only mode: you can only read and analyse the codebase, not modify it.`
+        : `You are a helpful coding assistant. ` +
+          `You are working on ${this.repository}'s ${this.branch} branch ` +
+          `which is checked out to the root (/) directory. ` +
+          `You are allowed to read and write this codebase.`;
       this.chat = yield* Chat.fromPrompt([
         {
           role: "system",
-          content:
-            `You are a helpful coding assistant. ` +
-            `You are working on ${this.repository}'s ${this.branch} branch ` +
-            `which is checked out to the root (/) directory. ` +
-            `You are allowed to read and write this codebase.`,
+          content: systemContent,
         },
       ]);
       yield* logInfo(`[Thread:${this.id}] AI session initialized`);
@@ -51,22 +58,21 @@ export class Thread {
     return Effect.gen(this, function* () {
       yield* this.initSession();
 
+      const threadAi = yield* ThreadAi;
+
       yield* logInfo(
         `[Thread:${this.id}] Sending prompt: ${prompt.substring(0, 100)}...`,
       );
       this.messages.push({ role: "user", content: prompt });
 
       const MAX_STEPS = 15;
-      let currentPrompt: string | readonly any[] = prompt;
+      let currentPrompt: Prompt.RawInput = prompt;
 
       for (let step = 0; step < MAX_STEPS; step++) {
         yield* logDebug(
           `[Thread:${this.id}] generateText step ${step + 1}/${MAX_STEPS}`,
         );
-        const response = yield* this.chat!.generateText({
-          prompt: currentPrompt,
-          toolkit: CodingToolkit,
-        });
+        const response = yield* threadAi.generateStep(this.chat!, currentPrompt);
 
         if (response.text.length > 0) {
           yield* logInfo(
@@ -87,19 +93,11 @@ export class Thread {
           return "";
         }
 
-        const toolResults = response.content.filter(
-          (p) => p.type === "tool-result",
-        );
-        const toolCallEntries: ToolCall[] = response.toolCalls.map((tc) => {
-          const tr = toolResults.find(
-            (r) => r.type === "tool-result" && r.id === tc.id,
-          );
-          return {
-            name: tc.name,
-            params: tc.params,
-            result: tr?.type === "tool-result" ? tr.result : undefined,
-          };
-        });
+        const toolCallEntries: ToolCall[] = response.toolCalls.map((tc) => ({
+          name: tc.name,
+          params: tc.params,
+          result: response.toolResults.get(tc.id),
+        }));
         this.messages.push({ role: "tool", toolCalls: toolCallEntries });
 
         yield* logDebug(
