@@ -3,6 +3,7 @@ use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
+use bytes::Bytes;
 use clap::Parser;
 use coding_agent_client::{CodingAgent, ThreadInfo};
 use crossterm::{
@@ -13,6 +14,7 @@ use crossterm::{
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
+use futures_util::{SinkExt, StreamExt, TryStreamExt};
 use ratatui::{
     Frame, Terminal,
     backend::CrosstermBackend,
@@ -22,6 +24,7 @@ use ratatui::{
     widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap},
 };
 use tokio::sync::mpsc;
+use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tui_markdown::StyleSheet;
 
 #[derive(Parser)]
@@ -85,6 +88,7 @@ enum Message {
     Agent(RenderedMarkdown),
     Error(String),
     Pending(usize),
+    LogEvent(String),
 }
 
 struct ThreadSelector {
@@ -219,6 +223,148 @@ async fn main() -> anyhow::Result<()> {
     result
 }
 
+#[derive(Debug, Clone, serde::Deserialize)]
+#[allow(dead_code)]
+enum AgentEvent {
+    StdOut { timestamp: serde_json::Value, bytes: Vec<u8> },
+    StdErr { timestamp: serde_json::Value, bytes: Vec<u8> },
+    Log { timestamp: serde_json::Value, level: String, context: String, message: String },
+    InvocationStart { timestamp: serde_json::Value, function: String, idempotency_key: serde_json::Value },
+    InvocationFinished { timestamp: serde_json::Value, function: String, idempotency_key: serde_json::Value },
+    PluginError { timestamp: serde_json::Value, plugin_name: String, message: String },
+    ClientLagged { number_of_missed_messages: u64 },
+}
+
+fn spawn_log_stream(client: &CodingAgent, log_tx: mpsc::UnboundedSender<String>) {
+    let base_url = CodingAgent::worker_service_url();
+    let auth_token = CodingAgent::auth_token();
+    let agent_id = client.agent_id();
+    let component_id = agent_id.component_id.0.to_string();
+    let agent_name = agent_id.agent_id.clone();
+
+    tokio::spawn(async move {
+        loop {
+            match connect_log_stream(&base_url, &auth_token, &component_id, &agent_name, &log_tx).await {
+                Ok(()) => break,
+                Err(_) => {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            }
+        }
+    });
+}
+
+async fn connect_log_stream(
+    base_url: &url::Url,
+    auth_token: &str,
+    component_id: &str,
+    agent_name: &str,
+    log_tx: &mpsc::UnboundedSender<String>,
+) -> anyhow::Result<()> {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+    let mut url = base_url.clone();
+    let ws_scheme = if url.scheme() == "http" { "ws" } else { "wss" };
+    url.set_scheme(ws_scheme).map_err(|()| anyhow::anyhow!("Failed to set ws scheme"))?;
+    url.path_segments_mut()
+        .map_err(|()| anyhow::anyhow!("Failed to set url path"))?
+        .push("v1")
+        .push("components")
+        .push(component_id)
+        .push("workers")
+        .push(agent_name)
+        .push("connect");
+
+    let mut request = url.to_string().into_client_request()?;
+    request.headers_mut().insert(
+        "Authorization",
+        format!("Bearer {auth_token}").parse()?,
+    );
+
+    let (ws_stream, _) = tokio_tungstenite::connect_async_tls_with_config(
+        request, None, false, None,
+    ).await?;
+
+    let (mut write, read) = ws_stream.split();
+
+    let log_tx2 = log_tx.clone();
+    let read_task = tokio::spawn(async move {
+        let _ = read
+            .try_for_each(|msg| {
+                let log_tx = log_tx2.clone();
+                async move {
+                    if let Some(event) = parse_agent_event(msg) {
+                        let text = format_agent_event(&event);
+                        if !text.is_empty() {
+                            let _ = log_tx.send(text);
+                        }
+                    }
+                    Ok(())
+                }
+            })
+            .await;
+    });
+
+    let ping_task = tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(1));
+        let mut cnt: i64 = 1;
+        loop {
+            interval.tick().await;
+            if write
+                .send(WsMessage::Ping(Bytes::from(cnt.to_ne_bytes().to_vec()).into()))
+                .await
+                .is_err()
+            {
+                break;
+            }
+            cnt += 1;
+        }
+    });
+
+    tokio::select! {
+        _ = read_task => {}
+        _ = ping_task => {}
+    }
+
+    Ok(())
+}
+
+fn parse_agent_event(msg: WsMessage) -> Option<AgentEvent> {
+    match msg {
+        WsMessage::Text(s) => serde_json::from_str(s.as_str()).ok(),
+        WsMessage::Binary(data) => serde_json::from_slice(data.as_slice()).ok(),
+        _ => None,
+    }
+}
+
+fn format_agent_event(event: &AgentEvent) -> String {
+    match event {
+        AgentEvent::StdOut { bytes, .. } => {
+            let s = String::from_utf8_lossy(bytes);
+            if s.trim().is_empty() { String::new() } else { format!("[stdout] {}", s.trim()) }
+        }
+        AgentEvent::StdErr { bytes, .. } => {
+            let s = String::from_utf8_lossy(bytes);
+            if s.trim().is_empty() { String::new() } else { format!("[stderr] {}", s.trim()) }
+        }
+        AgentEvent::Log { level, context, message, .. } => {
+            format!("[{level:?}] [{context}] {message}")
+        }
+        AgentEvent::InvocationStart { function, .. } => {
+            format!("[invoke] STARTED {function}")
+        }
+        AgentEvent::InvocationFinished { function, .. } => {
+            format!("[invoke] FINISHED {function}")
+        }
+        AgentEvent::PluginError { plugin_name, message, .. } => {
+            format!("[plugin:{plugin_name}] {message}")
+        }
+        AgentEvent::ClientLagged { number_of_missed_messages } => {
+            format!("[stream] missed {number_of_missed_messages} messages")
+        }
+    }
+}
+
 enum AgentResponse {
     Prompt(String),
     Threads(Vec<ThreadInfo>),
@@ -278,15 +424,30 @@ async fn run_app(
     client: Arc<CodingAgent>,
 ) -> anyhow::Result<()> {
     let (resp_tx, mut resp_rx) = mpsc::unbounded_channel::<AgentResponse>();
+    let (log_tx, mut log_rx) = mpsc::unbounded_channel::<String>();
+
+    spawn_log_stream(&client, log_tx);
 
     loop {
         terminal.draw(|f| ui(f, app))?;
 
+        // Drain incoming log events while pending
+        if app.pending {
+            while let Ok(log_line) = log_rx.try_recv() {
+                // Insert log events before the Pending spinner
+                let insert_pos = app.messages.len().saturating_sub(1);
+                if matches!(app.messages.last(), Some(Message::Pending(_))) {
+                    app.messages.insert(insert_pos, Message::LogEvent(log_line));
+                } else {
+                    app.messages.push(Message::LogEvent(log_line));
+                }
+            }
+        }
+
         // Check for completed agent responses
         while let Ok(response) = resp_rx.try_recv() {
-            if matches!(app.messages.last(), Some(Message::Pending(_))) {
-                app.messages.pop();
-            }
+            // Remove log events and pending spinner
+            app.messages.retain(|m| !matches!(m, Message::LogEvent(_) | Message::Pending(_)));
             app.pending = false;
             app.auto_scroll = true;
 
@@ -629,6 +790,12 @@ fn ui(f: &mut Frame, app: &mut App) {
                 lines.push(Line::styled(
                     format!("[error] {text}"),
                     Style::default().fg(Color::Red),
+                ));
+            }
+            Message::LogEvent(text) => {
+                lines.push(Line::styled(
+                    text.clone(),
+                    Style::default().fg(Color::DarkGray),
                 ));
             }
             Message::Pending(tick) => {

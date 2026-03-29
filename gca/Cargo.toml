@@ -12,6 +12,12 @@ anyhow = "1"
 tui-markdown = "0.3"
 golem-client = { git = "https://github.com/golemcloud/golem", branch = "main" }
 coding-agent-client = { path = "../gca-agents/golem-temp/bridge-sdk/rust/coding-agent-client" }
+tokio-tungstenite = { version = "0.25.0", features = ["native-tls"] }
+futures-util = "0.3"
+url = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+bytes = "1"
 
 [patch."https://github.com/golemcloud/golem"]
 golem-client = { path = "../../golem/golem-client" }
