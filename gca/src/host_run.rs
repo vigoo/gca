@@ -6,6 +6,16 @@ use anyhow::{anyhow, bail};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::mpsc;
 
+fn reject_path_traversal(path: &str, label: &str) -> anyhow::Result<()> {
+    use std::path::Component;
+    for component in Path::new(path).components() {
+        if matches!(component, Component::ParentDir) {
+            bail!("{label} must not contain '..' components");
+        }
+    }
+    Ok(())
+}
+
 /// Check that a command is allowed by the hardcoded whitelist.
 ///
 /// Rules:
@@ -26,6 +36,7 @@ pub fn check_whitelist(command: &str) -> anyhow::Result<()> {
         .map(|c| c.as_os_str() == "target")
         .unwrap_or(false)
     {
+        reject_path_traversal(command, "command")?;
         return Ok(());
     }
 
@@ -135,6 +146,7 @@ pub async fn run_command(
         // Strip leading `/` so absolute paths from the agent are treated as
         // relative to the mirror root
         let wd = wd.strip_prefix('/').unwrap_or(wd);
+        reject_path_traversal(wd, "working_dir")?;
         let rel = Path::new(wd);
         cwd = cwd.join(rel);
         if !cwd.starts_with(mirror_root) {
@@ -145,6 +157,7 @@ pub async fn run_command(
     // Commands with a path component are resolved relative to the mirror root;
     // bare command names (like `cargo`) are executed via PATH.
     let resolved_command = if command.contains('/') || command.contains('\\') {
+        reject_path_traversal(command, "command")?;
         mirror_root.join(command).to_string_lossy().into_owned()
     } else {
         command.to_string()
@@ -154,83 +167,91 @@ pub async fn run_command(
         let _ = tx.send(format!("$ {command} {}", args.join(" ")));
     }
 
-    let result = tokio::time::timeout(timeout, async {
-        let mut child = tokio::process::Command::new(&resolved_command)
-            .args(args)
-            .envs(env_vars)
-            .current_dir(&cwd)
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()?;
+    let mut child = tokio::process::Command::new(&resolved_command)
+        .args(args)
+        .envs(env_vars)
+        .current_dir(&cwd)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
 
-        let stdout = child.stdout.take().unwrap();
-        let stderr = child.stderr.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
 
-        // Both readers send to a single channel to preserve arrival order
-        let (line_tx, mut line_rx) = mpsc::unbounded_channel::<String>();
+    // Both readers send to a single channel to preserve arrival order
+    let (line_tx, mut line_rx) = mpsc::unbounded_channel::<String>();
 
-        let line_tx_out = line_tx.clone();
-        let stdout_task = tokio::spawn(async move {
-            let mut reader = BufReader::new(stdout).lines();
-            while let Ok(Some(line)) = reader.next_line().await {
-                let _ = line_tx_out.send(line);
-            }
-        });
-
-        let line_tx_err = line_tx.clone();
-        let stderr_task = tokio::spawn(async move {
-            let mut reader = BufReader::new(stderr).lines();
-            while let Ok(Some(line)) = reader.next_line().await {
-                let _ = line_tx_err.send(line);
-            }
-        });
-
-        // Drop our copy so the channel closes when both tasks finish
-        drop(line_tx);
-
-        let mut collected_lines: Vec<String> = Vec::new();
-        while let Some(line) = line_rx.recv().await {
-            if let Some(ref tx) = output_tx {
-                let _ = tx.send(line.clone());
-            }
-            collected_lines.push(line);
+    let line_tx_out = line_tx.clone();
+    let stdout_task = tokio::spawn(async move {
+        let mut reader = BufReader::new(stdout).lines();
+        while let Ok(Some(line)) = reader.next_line().await {
+            let _ = line_tx_out.send(line);
         }
+    });
 
+    let line_tx_err = line_tx.clone();
+    let stderr_task = tokio::spawn(async move {
+        let mut reader = BufReader::new(stderr).lines();
+        while let Ok(Some(line)) = reader.next_line().await {
+            let _ = line_tx_err.send(line);
+        }
+    });
+
+    // Drop our copy so the channel closes when both tasks finish
+    drop(line_tx);
+
+    let mut collected_lines: Vec<String> = Vec::new();
+    let sleep = tokio::time::sleep(timeout);
+    tokio::pin!(sleep);
+
+    let mut timed_out = false;
+    loop {
+        tokio::select! {
+            line = line_rx.recv() => {
+                match line {
+                    Some(line) => {
+                        if let Some(ref tx) = output_tx {
+                            let _ = tx.send(line.clone());
+                        }
+                        collected_lines.push(line);
+                    }
+                    None => break,
+                }
+            }
+            _ = &mut sleep => {
+                timed_out = true;
+                break;
+            }
+        }
+    }
+
+    if timed_out {
+        let timeout_msg = format!("Command timed out after {}s", timeout.as_secs());
+        if let Some(ref tx) = output_tx {
+            let _ = tx.send(timeout_msg.clone());
+        }
+        collected_lines.push(timeout_msg);
+        let combined = collected_lines.join("\n");
+        tokio::fs::write(&output_path, &combined).await?;
+        let size_bytes = combined.len() as u64;
+        let size_lines = collected_lines.len();
+        // child is dropped here, kill_on_drop will kill it
+        Ok((output_filename, -1, size_bytes, size_lines))
+    } else {
         stdout_task
             .await
             .map_err(|e| anyhow!("stdout reader panicked: {e}"))?;
         stderr_task
             .await
             .map_err(|e| anyhow!("stderr reader panicked: {e}"))?;
-
         let status = child.wait().await?;
-
+        let exit_code = status.code().unwrap_or(-1);
         let combined = collected_lines.join("\n");
         tokio::fs::write(&output_path, &combined).await?;
-
-        let exit_code = status.code().unwrap_or(-1);
         let size_bytes = combined.len() as u64;
         let size_lines = collected_lines.len();
-        Ok::<_, anyhow::Error>((exit_code, size_bytes, size_lines))
-    })
-    .await;
-
-    match result {
-        Ok(Ok((exit_code, size_bytes, size_lines))) => {
-            Ok((output_filename, exit_code, size_bytes, size_lines))
-        }
-        Ok(Err(e)) => Err(e),
-        Err(_) => {
-            // Timeout: write an error message to the output file
-            let msg = format!("Command timed out after {}s", timeout.as_secs());
-            if let Some(ref tx) = output_tx {
-                let _ = tx.send(msg.clone());
-            }
-            tokio::fs::write(&output_path, &msg).await?;
-            let size_bytes = msg.len() as u64;
-            let size_lines = 1;
-            Ok((output_filename, -1, size_bytes, size_lines))
-        }
+        Ok((output_filename, exit_code, size_bytes, size_lines))
     }
 }
 
@@ -246,6 +267,7 @@ pub async fn read_output(
         bail!("filename must be a relative path");
     }
 
+    reject_path_traversal(filename, "filename")?;
     let full_path = mirror_root.join(filename);
     if !full_path.starts_with(mirror_root) {
         bail!("filename must not escape mirror root");

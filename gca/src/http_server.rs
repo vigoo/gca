@@ -9,7 +9,7 @@ use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{OnceCell, mpsc};
+use tokio::sync::{Mutex, OnceCell, mpsc};
 
 use crate::host_run;
 
@@ -28,6 +28,7 @@ struct AppState {
     config: ServerConfig,
     agent: OnceCell<AgentCtx>,
     output_tx: mpsc::UnboundedSender<String>,
+    run_lock: Mutex<()>,
 }
 
 pub struct HttpServerHandle {
@@ -59,6 +60,7 @@ pub async fn start(
         config,
         agent: OnceCell::new(),
         output_tx,
+        run_lock: Mutex::new(()),
     });
 
     let app = Router::new()
@@ -100,6 +102,8 @@ async fn handle_run(
     State(state): State<Arc<AppState>>,
     Json(req): Json<RunRequest>,
 ) -> Result<Json<RunResponse>, (StatusCode, String)> {
+    let _guard = state.run_lock.lock().await;
+
     let agent = state.agent.get().ok_or_else(|| {
         let msg = "Agent not bound yet".to_string();
         let _ = state.output_tx.send(format!("[host-run error] {msg}"));

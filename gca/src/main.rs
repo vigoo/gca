@@ -279,6 +279,14 @@ async fn main() -> anyhow::Result<()> {
 
     let mut app = App::new(repo, branch);
 
+    // Install panic hook to restore terminal on panic
+    let original_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic_info| {
+        let _ = disable_raw_mode();
+        let _ = execute!(io::stdout(), LeaveAlternateScreen, DisableMouseCapture);
+        original_hook(panic_info);
+    }));
+
     enable_raw_mode()?;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
@@ -392,7 +400,7 @@ async fn connect_log_stream(
     let (mut write, read) = ws_stream.split();
 
     let log_tx2 = log_tx.clone();
-    let read_task = tokio::spawn(async move {
+    let mut read_task = tokio::spawn(async move {
         let _ = read
             .try_for_each(|msg| {
                 let log_tx = log_tx2.clone();
@@ -409,7 +417,7 @@ async fn connect_log_stream(
             .await;
     });
 
-    let ping_task = tokio::spawn(async move {
+    let mut ping_task = tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(1));
         let mut cnt: i64 = 1;
         loop {
@@ -428,8 +436,12 @@ async fn connect_log_stream(
     });
 
     tokio::select! {
-        _ = read_task => {}
-        _ = ping_task => {}
+        _ = &mut read_task => {
+            ping_task.abort();
+        }
+        _ = &mut ping_task => {
+            read_task.abort();
+        }
     }
 
     Ok(())
@@ -598,6 +610,24 @@ async fn run_app(
     let (resp_tx, mut resp_rx) = mpsc::unbounded_channel::<AgentResponse>();
     let (log_tx, mut log_rx) = mpsc::unbounded_channel::<String>();
 
+    // Spawn a dedicated blocking thread for terminal event reading
+    let (term_ev_tx, mut term_ev_rx) = mpsc::unbounded_channel::<Event>();
+    tokio::task::spawn_blocking(move || {
+        loop {
+            match event::read() {
+                Ok(ev) => {
+                    if term_ev_tx.send(ev).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    // Tick interval for spinner animation
+    let mut tick_interval = tokio::time::interval(Duration::from_millis(100));
+
     spawn_log_stream(&client, log_tx);
 
     // Fetch history for the initial active thread
@@ -606,243 +636,270 @@ async fn run_app(
     loop {
         terminal.draw(|f| ui(f, app))?;
 
-        // Drain incoming log events and host run output while pending
+        // Wait for any event via select!
+        tokio::select! {
+            ev = term_ev_rx.recv() => {
+                if let Some(ev) = ev {
+                    handle_terminal_event(app, &client, &resp_tx, ev);
+                }
+            }
+            response = resp_rx.recv() => {
+                if let Some(response) = response {
+                    handle_agent_response(app, &client, &resp_tx, response);
+                }
+            }
+            log_line = log_rx.recv(), if app.pending => {
+                if let Some(log_line) = log_line {
+                    insert_before_pending(&mut app.messages, Message::LogEvent(log_line));
+                }
+            }
+            run_line = host_run_rx.recv(), if app.pending => {
+                if let Some(run_line) = run_line {
+                    insert_before_pending(&mut app.messages, Message::HostRun(run_line));
+                }
+            }
+            _ = tick_interval.tick(), if app.pending => {
+                app.tick += 1;
+                if let Some(Message::Pending(_)) = app.messages.last() {
+                    if let Some(last) = app.messages.last_mut() {
+                        *last = Message::Pending(app.tick);
+                    }
+                }
+            }
+        }
+
+        // Drain any additional queued events without blocking
+        while let Ok(ev) = term_ev_rx.try_recv() {
+            handle_terminal_event(app, &client, &resp_tx, ev);
+        }
+        while let Ok(response) = resp_rx.try_recv() {
+            handle_agent_response(app, &client, &resp_tx, response);
+        }
         if app.pending {
             while let Ok(log_line) = log_rx.try_recv() {
-                // Insert log events before the Pending spinner
-                let insert_pos = app.messages.len().saturating_sub(1);
-                if matches!(app.messages.last(), Some(Message::Pending(_))) {
-                    app.messages.insert(insert_pos, Message::LogEvent(log_line));
-                } else {
-                    app.messages.push(Message::LogEvent(log_line));
-                }
+                insert_before_pending(&mut app.messages, Message::LogEvent(log_line));
             }
             while let Ok(run_line) = host_run_rx.try_recv() {
-                let insert_pos = app.messages.len().saturating_sub(1);
-                if matches!(app.messages.last(), Some(Message::Pending(_))) {
-                    app.messages.insert(insert_pos, Message::HostRun(run_line));
-                } else {
-                    app.messages.push(Message::HostRun(run_line));
-                }
-            }
-        }
-
-        // Check for completed agent responses
-        while let Ok(response) = resp_rx.try_recv() {
-            // Remove log events, host run output, and pending spinner
-            app.messages.retain(|m| {
-                !matches!(
-                    m,
-                    Message::LogEvent(_) | Message::HostRun(_) | Message::Pending(_)
-                )
-            });
-            app.pending = false;
-            app.auto_scroll = true;
-
-            match response {
-                AgentResponse::Prompt(text) => {
-                    let rendered = render_markdown(&text);
-                    app.messages.push(Message::Agent(RenderedMarkdown {
-                        _source: text,
-                        lines: rendered,
-                    }));
-                }
-                AgentResponse::Threads(threads) => {
-                    if app.select_thread_on_list {
-                        app.select_thread_on_list = false;
-                        let active: Vec<_> = threads.into_iter().filter(|t| !t.archived).collect();
-                        if active.is_empty() {
-                            app.messages
-                                .push(Message::System("No active threads.".to_string()));
-                        } else {
-                            app.thread_selector = Some(ThreadSelector::new(active));
-                        }
-                    } else {
-                        let count = threads.len();
-                        let active_count = threads.iter().filter(|t| !t.archived).count();
-                        app.messages.push(Message::System(format!(
-                            "Found {count} threads ({active_count} active)"
-                        )));
-                        for t in &threads {
-                            let display = thread_display_name(t);
-                            let status = if t.archived { " [archived]" } else { "" };
-                            app.messages.push(Message::System(format!(
-                                "  {}{status} - {display}",
-                                t.id.id
-                            )));
-                        }
-                    }
-                }
-                AgentResponse::Archived(new_thread_id) => {
-                    app.messages.push(Message::System(format!(
-                        "Thread archived. New thread: {new_thread_id}"
-                    )));
-                    // After archiving, open thread selector
-                    app.select_thread_on_list = true;
-                    app.messages.push(Message::Pending(0));
-                    app.pending = true;
-                    spawn_agent(&client, &resp_tx, |c| {
-                        Box::pin(async move {
-                            match c.list_threads().await {
-                                Ok(threads) => AgentResponse::Threads(threads),
-                                Err(e) => AgentResponse::Err(e.to_string()),
-                            }
-                        })
-                    });
-                }
-                AgentResponse::Handoff(thread_id) => {
-                    app.messages.push(Message::System(format!(
-                        "Handed off to thread: {}",
-                        thread_id.id
-                    )));
-                    spawn_fetch_history(app, &client, &resp_tx);
-                }
-                AgentResponse::NewThread(thread_id) => {
-                    app.messages.push(Message::System(format!(
-                        "New thread created: {}",
-                        thread_id.id
-                    )));
-                    spawn_fetch_history(app, &client, &resp_tx);
-                }
-                AgentResponse::ActivatedThread => {
-                    app.messages
-                        .push(Message::System("Thread activated.".to_string()));
-                    spawn_fetch_history(app, &client, &resp_tx);
-                }
-                AgentResponse::History(history) => {
-                    app.messages = rebuild_messages_from_history(history);
-                }
-                AgentResponse::Err(e) => {
-                    app.messages.push(Message::Error(e));
-                    app.select_thread_on_list = false;
-                }
-            }
-        }
-
-        // Drain all pending events
-        let mut had_events = false;
-        while event::poll(Duration::ZERO)? {
-            had_events = true;
-            let ev = event::read()?;
-
-            // If thread selector is open, route events there
-            if app.thread_selector.is_some() {
-                match ev {
-                    Event::Key(key) if key.kind == KeyEventKind::Press => match key.code {
-                        KeyCode::Esc => {
-                            app.thread_selector = None;
-                        }
-                        KeyCode::Up => {
-                            app.thread_selector.as_mut().unwrap().previous();
-                        }
-                        KeyCode::Down => {
-                            app.thread_selector.as_mut().unwrap().next();
-                        }
-                        KeyCode::Enter => {
-                            let selected = app
-                                .thread_selector
-                                .as_ref()
-                                .and_then(|s| s.selected_thread().cloned());
-                            app.thread_selector = None;
-                            if let Some(thread) = selected {
-                                app.messages.push(Message::System(format!(
-                                    "Activating thread: {}",
-                                    thread.id.id
-                                )));
-                                app.messages.push(Message::Pending(0));
-                                app.pending = true;
-                                app.auto_scroll = true;
-                                let thread_id = thread.id.clone();
-                                spawn_agent(&client, &resp_tx, move |c| {
-                                    Box::pin(async move {
-                                        match c.activate_thread(thread_id).await {
-                                            Ok(()) => AgentResponse::ActivatedThread,
-                                            Err(e) => AgentResponse::Err(e.to_string()),
-                                        }
-                                    })
-                                });
-                            }
-                        }
-                        _ => {}
-                    },
-                    Event::Mouse(mouse) => match mouse.kind {
-                        MouseEventKind::ScrollUp => {
-                            app.thread_selector.as_mut().unwrap().previous();
-                        }
-                        MouseEventKind::ScrollDown => {
-                            app.thread_selector.as_mut().unwrap().next();
-                        }
-                        _ => {}
-                    },
-                    _ => {}
-                }
-                continue;
-            }
-
-            // Normal mode
-            match ev {
-                Event::Key(key) => {
-                    if key.kind != KeyEventKind::Press {
-                        continue;
-                    }
-                    match key.code {
-                        KeyCode::Enter => {
-                            let input = app.input.drain(..).collect::<String>();
-                            let trimmed = input.trim().to_string();
-                            if trimmed.is_empty() {
-                                continue;
-                            }
-                            handle_command(app, &client, &resp_tx, &trimmed);
-                        }
-                        KeyCode::Char('c')
-                            if key.modifiers.contains(event::KeyModifiers::CONTROL) =>
-                        {
-                            app.should_quit = true;
-                        }
-                        KeyCode::Char(c) => {
-                            app.input.push(c);
-                            app.auto_scroll = true;
-                        }
-                        KeyCode::Backspace => {
-                            app.input.pop();
-                            app.auto_scroll = true;
-                        }
-                        KeyCode::Esc => {
-                            app.should_quit = true;
-                        }
-                        _ => {}
-                    }
-                }
-                Event::Mouse(mouse) => match mouse.kind {
-                    MouseEventKind::ScrollUp => {
-                        app.scroll_offset = app.scroll_offset.saturating_sub(3);
-                        app.auto_scroll = false;
-                    }
-                    MouseEventKind::ScrollDown => {
-                        app.scroll_offset = app.scroll_offset.saturating_add(3);
-                    }
-                    _ => {}
-                },
-                _ => {}
-            }
-        }
-
-        if !had_events {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-
-        if app.pending {
-            app.tick += 1;
-            if let Some(Message::Pending(_)) = app.messages.last()
-                && let Some(last) = app.messages.last_mut()
-            {
-                *last = Message::Pending(app.tick);
+                insert_before_pending(&mut app.messages, Message::HostRun(run_line));
             }
         }
 
         if app.should_quit {
             return Ok(());
         }
+    }
+}
+
+fn insert_before_pending(messages: &mut Vec<Message>, msg: Message) {
+    let insert_pos = messages.len().saturating_sub(1);
+    if matches!(messages.last(), Some(Message::Pending(_))) {
+        messages.insert(insert_pos, msg);
+    } else {
+        messages.push(msg);
+    }
+}
+
+fn handle_agent_response(
+    app: &mut App,
+    client: &Arc<CodingAgent>,
+    resp_tx: &mpsc::UnboundedSender<AgentResponse>,
+    response: AgentResponse,
+) {
+    // Remove log events, host run output, and pending spinner
+    app.messages.retain(|m| {
+        !matches!(
+            m,
+            Message::LogEvent(_) | Message::HostRun(_) | Message::Pending(_)
+        )
+    });
+    app.pending = false;
+    app.auto_scroll = true;
+
+    match response {
+        AgentResponse::Prompt(text) => {
+            let rendered = render_markdown(&text);
+            app.messages.push(Message::Agent(RenderedMarkdown {
+                _source: text,
+                lines: rendered,
+            }));
+        }
+        AgentResponse::Threads(threads) => {
+            if app.select_thread_on_list {
+                app.select_thread_on_list = false;
+                let active: Vec<_> = threads.into_iter().filter(|t| !t.archived).collect();
+                if active.is_empty() {
+                    app.messages
+                        .push(Message::System("No active threads.".to_string()));
+                } else {
+                    app.thread_selector = Some(ThreadSelector::new(active));
+                }
+            } else {
+                let count = threads.len();
+                let active_count = threads.iter().filter(|t| !t.archived).count();
+                app.messages.push(Message::System(format!(
+                    "Found {count} threads ({active_count} active)"
+                )));
+                for t in &threads {
+                    let display = thread_display_name(t);
+                    let status = if t.archived { " [archived]" } else { "" };
+                    app.messages.push(Message::System(format!(
+                        "  {}{status} - {display}",
+                        t.id.id
+                    )));
+                }
+            }
+        }
+        AgentResponse::Archived(new_thread_id) => {
+            app.messages.push(Message::System(format!(
+                "Thread archived. New thread: {new_thread_id}"
+            )));
+            // After archiving, open thread selector
+            app.select_thread_on_list = true;
+            app.messages.push(Message::Pending(0));
+            app.pending = true;
+            spawn_agent(client, resp_tx, |c| {
+                Box::pin(async move {
+                    match c.list_threads().await {
+                        Ok(threads) => AgentResponse::Threads(threads),
+                        Err(e) => AgentResponse::Err(e.to_string()),
+                    }
+                })
+            });
+        }
+        AgentResponse::Handoff(thread_id) => {
+            app.messages.push(Message::System(format!(
+                "Handed off to thread: {}",
+                thread_id.id
+            )));
+            spawn_fetch_history(app, client, resp_tx);
+        }
+        AgentResponse::NewThread(thread_id) => {
+            app.messages.push(Message::System(format!(
+                "New thread created: {}",
+                thread_id.id
+            )));
+            spawn_fetch_history(app, client, resp_tx);
+        }
+        AgentResponse::ActivatedThread => {
+            app.messages
+                .push(Message::System("Thread activated.".to_string()));
+            spawn_fetch_history(app, client, resp_tx);
+        }
+        AgentResponse::History(history) => {
+            app.messages = rebuild_messages_from_history(history);
+        }
+        AgentResponse::Err(e) => {
+            app.messages.push(Message::Error(e));
+            app.select_thread_on_list = false;
+        }
+    }
+}
+
+fn handle_terminal_event(
+    app: &mut App,
+    client: &Arc<CodingAgent>,
+    resp_tx: &mpsc::UnboundedSender<AgentResponse>,
+    ev: Event,
+) {
+    // If thread selector is open, route events there
+    if app.thread_selector.is_some() {
+        match ev {
+            Event::Key(key) if key.kind == KeyEventKind::Press => match key.code {
+                KeyCode::Esc => {
+                    app.thread_selector = None;
+                }
+                KeyCode::Up => {
+                    app.thread_selector.as_mut().unwrap().previous();
+                }
+                KeyCode::Down => {
+                    app.thread_selector.as_mut().unwrap().next();
+                }
+                KeyCode::Enter => {
+                    let selected = app
+                        .thread_selector
+                        .as_ref()
+                        .and_then(|s| s.selected_thread().cloned());
+                    app.thread_selector = None;
+                    if let Some(thread) = selected {
+                        app.messages.push(Message::System(format!(
+                            "Activating thread: {}",
+                            thread.id.id
+                        )));
+                        app.messages.push(Message::Pending(0));
+                        app.pending = true;
+                        app.auto_scroll = true;
+                        let thread_id = thread.id.clone();
+                        spawn_agent(client, resp_tx, move |c| {
+                            Box::pin(async move {
+                                match c.activate_thread(thread_id).await {
+                                    Ok(()) => AgentResponse::ActivatedThread,
+                                    Err(e) => AgentResponse::Err(e.to_string()),
+                                }
+                            })
+                        });
+                    }
+                }
+                _ => {}
+            },
+            Event::Mouse(mouse) => match mouse.kind {
+                MouseEventKind::ScrollUp => {
+                    app.thread_selector.as_mut().unwrap().previous();
+                }
+                MouseEventKind::ScrollDown => {
+                    app.thread_selector.as_mut().unwrap().next();
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        return;
+    }
+
+    // Normal mode
+    match ev {
+        Event::Key(key) => {
+            if key.kind != KeyEventKind::Press {
+                return;
+            }
+            match key.code {
+                KeyCode::Enter => {
+                    let input = std::mem::take(&mut app.input);
+                    let trimmed = input.trim().to_string();
+                    if trimmed.is_empty() {
+                        return;
+                    }
+                    handle_command(app, client, resp_tx, &trimmed);
+                }
+                KeyCode::Char('c')
+                    if key.modifiers.contains(event::KeyModifiers::CONTROL) =>
+                {
+                    app.should_quit = true;
+                }
+                KeyCode::Char(c) => {
+                    app.input.push(c);
+                    app.auto_scroll = true;
+                }
+                KeyCode::Backspace => {
+                    app.input.pop();
+                    app.auto_scroll = true;
+                }
+                KeyCode::Esc => {
+                    app.should_quit = true;
+                }
+                _ => {}
+            }
+        }
+        Event::Mouse(mouse) => match mouse.kind {
+            MouseEventKind::ScrollUp => {
+                app.scroll_offset = app.scroll_offset.saturating_sub(3);
+                app.auto_scroll = false;
+            }
+            MouseEventKind::ScrollDown => {
+                app.scroll_offset = app.scroll_offset.saturating_add(3);
+            }
+            _ => {}
+        },
+        _ => {}
     }
 }
 
