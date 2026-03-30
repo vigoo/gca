@@ -7,23 +7,28 @@ import * as path from "node:path";
 import git from "isomorphic-git";
 import http from "isomorphic-git/http/web";
 import { logDebug, logInfo } from "./log";
-import { Thread } from "./thread";
+import { Thread, type ThreadId } from "./thread";
 import { ThreadAi, makeThreadAiLayer } from "./thread-ai";
 
 const REPO_DIR = "/";
 
+type HistoryEntry =
+  | { tag: "user"; message: string }
+  | { tag: "assistant"; message: string };
+
 type ThreadInfo = {
-  id: string;
+  id: ThreadId;
   archived: boolean;
+  topic: string | undefined;
   summary: string | undefined;
 };
 
 class ThreadNotFound extends Data.TaggedError("ThreadNotFound")<{
-  readonly threadId: string;
+  readonly threadId: ThreadId;
 }> {}
 
 class ThreadArchived extends Data.TaggedError("ThreadArchived")<{
-  readonly threadId: string;
+  readonly threadId: ThreadId;
 }> {}
 
 class NoActiveThread extends Data.TaggedError("NoActiveThread")<{
@@ -48,7 +53,7 @@ export class CodingAgent extends BaseAgent {
   readonly config: Config<CodingAgentConfig>;
   repoInitialized: boolean = false;
   threads: Map<string, Thread> = new Map();
-  activeThreadId: string;
+  activeThreadId: ThreadId;
 
   constructor(
     repository: string,
@@ -61,13 +66,13 @@ export class CodingAgent extends BaseAgent {
     this.config = config;
     this.readOnly = this.phantomId() !== undefined;
 
-    const threadId = crypto.randomUUID();
+    const threadId: ThreadId = { id: crypto.randomUUID() };
     const thread = new Thread(threadId, repository, branch, this.readOnly);
-    this.threads.set(threadId, thread);
+    this.threads.set(threadId.id, thread);
     this.activeThreadId = threadId;
 
     console.info(
-      `[CodingAgent] Constructed: repository=${repository}, branch=${branch}, readOnly=${this.readOnly}, activeThreadId=${threadId}`,
+      `[CodingAgent] Constructed: repository=${repository}, branch=${branch}, readOnly=${this.readOnly}, activeThreadId=${threadId.id}`,
     );
   }
 
@@ -76,7 +81,7 @@ export class CodingAgent extends BaseAgent {
       Effect.gen(this, function* () {
         yield* this.initRepo();
 
-        const thread = this.threads.get(this.activeThreadId);
+        const thread = this.threads.get(this.activeThreadId.id);
         if (!thread) {
           return yield* new ThreadNotFound({ threadId: this.activeThreadId });
         }
@@ -85,7 +90,7 @@ export class CodingAgent extends BaseAgent {
           `[CodingAgent.sendPrompt] API key starts with: ${apiKey.substring(0, 10)}...`,
         );
         yield* logInfo(
-          `[CodingAgent.sendPrompt] Sending prompt to thread ${this.activeThreadId}`,
+          `[CodingAgent.sendPrompt] Sending prompt to thread ${this.activeThreadId.id}`,
         );
         const exaKey = this.config.value.exaApiKey.get();
         const threadAccessor = (id: string) => this.threads.get(id);
@@ -103,22 +108,57 @@ export class CodingAgent extends BaseAgent {
     );
   }
 
+  async getActiveThreadId(): Promise<ThreadId> {
+    return this.activeThreadId;
+  }
+
   async listThreads(): Promise<ThreadInfo[]> {
     const result: ThreadInfo[] = [];
-    for (const [id, thread] of this.threads) {
+    for (const [, thread] of this.threads) {
       result.push({
-        id,
+        id: thread.id,
         archived: thread.archived,
-        summary: thread.archivedSummary,
+        topic: thread.archived ? undefined : thread.topic,
+        summary: thread.archived ? thread.archivedSummary : undefined,
       });
     }
     return result;
   }
 
-  async activateThread(threadId: string): Promise<void> {
+  async newThread(): Promise<ThreadId> {
+    const threadId: ThreadId = { id: crypto.randomUUID() };
+    const thread = new Thread(threadId, this.repository, this.branch, this.readOnly);
+    this.threads.set(threadId.id, thread);
+    this.activeThreadId = threadId;
+    console.info(`[CodingAgent.newThread] Created and activated new thread ${threadId.id}`);
+    return threadId;
+  }
+
+  async getHistory(): Promise<HistoryEntry[]> {
     return Effect.runPromise(
       Effect.gen(this, function* () {
-        const thread = this.threads.get(threadId);
+        const thread = this.threads.get(this.activeThreadId.id);
+        if (!thread) {
+          return yield* new NoActiveThread({ reason: "No active thread" });
+        }
+        const messages = thread.getMessages(0, thread.messageCount);
+        const result: HistoryEntry[] = [];
+        for (const m of messages) {
+          if (m.role === "user") {
+            result.push({ tag: "user", message: m.content });
+          } else if (m.role === "assistant") {
+            result.push({ tag: "assistant", message: m.content });
+          }
+        }
+        return result;
+      }),
+    );
+  }
+
+  async activateThread(threadId: ThreadId): Promise<void> {
+    return Effect.runPromise(
+      Effect.gen(this, function* () {
+        const thread = this.threads.get(threadId.id);
         if (!thread) {
           return yield* new ThreadNotFound({ threadId });
         }
@@ -126,7 +166,7 @@ export class CodingAgent extends BaseAgent {
           return yield* new ThreadArchived({ threadId });
         }
         this.activeThreadId = threadId;
-        yield* logInfo(`[CodingAgent.activateThread] Activated thread ${threadId}`);
+        yield* logInfo(`[CodingAgent.activateThread] Activated thread ${threadId.id}`);
       }),
     );
   }
@@ -134,7 +174,7 @@ export class CodingAgent extends BaseAgent {
   async archiveThread(): Promise<string> {
     return Effect.runPromise(
       Effect.gen(this, function* () {
-        const thread = this.threads.get(this.activeThreadId);
+        const thread = this.threads.get(this.activeThreadId.id);
         if (!thread) {
           return yield* new NoActiveThread({ reason: "No active thread" });
         }
@@ -143,7 +183,7 @@ export class CodingAgent extends BaseAgent {
         const exaKey = this.config.value.exaApiKey.get();
         const threadAccessor = (id: string) => this.threads.get(id);
 
-        yield* logInfo(`[CodingAgent.archiveThread] Archiving thread ${this.activeThreadId}`);
+        yield* logInfo(`[CodingAgent.archiveThread] Archiving thread ${this.activeThreadId.id}`);
 
         const summary = yield* Effect.gen(function* () {
           const threadAi = yield* ThreadAi;
@@ -156,22 +196,22 @@ export class CodingAgent extends BaseAgent {
         thread.archived = true;
         thread.archivedSummary = summary;
 
-        const newThreadId = crypto.randomUUID();
+        const newThreadId: ThreadId = { id: crypto.randomUUID() };
         const newThread = new Thread(newThreadId, this.repository, this.branch, this.readOnly);
-        this.threads.set(newThreadId, newThread);
+        this.threads.set(newThreadId.id, newThread);
         this.activeThreadId = newThreadId;
 
-        yield* logInfo(`[CodingAgent.archiveThread] Archived thread, new active thread: ${newThreadId}`);
+        yield* logInfo(`[CodingAgent.archiveThread] Archived thread, new active thread: ${newThreadId.id}`);
         return summary;
       }),
     );
   }
 
-  async handoff(goal: string): Promise<string> {
+  async handoff(goal: string): Promise<ThreadId> {
     return Effect.runPromise(
       Effect.gen(this, function* () {
         const oldThreadId = this.activeThreadId;
-        const thread = this.threads.get(oldThreadId);
+        const thread = this.threads.get(oldThreadId.id);
         if (!thread) {
           return yield* new NoActiveThread({ reason: "No active thread" });
         }
@@ -180,7 +220,7 @@ export class CodingAgent extends BaseAgent {
         const exaKey = this.config.value.exaApiKey.get();
         const threadAccessor = (id: string) => this.threads.get(id);
 
-        yield* logInfo(`[CodingAgent.handoff] Handing off from thread ${oldThreadId}`);
+        yield* logInfo(`[CodingAgent.handoff] Handing off from thread ${oldThreadId.id}`);
 
         const summary = yield* Effect.gen(function* () {
           const threadAi = yield* ThreadAi;
@@ -193,17 +233,17 @@ export class CodingAgent extends BaseAgent {
         thread.archived = true;
         thread.archivedSummary = summary;
 
-        const newThreadId = crypto.randomUUID();
+        const newThreadId: ThreadId = { id: crypto.randomUUID() };
         const newThread = new Thread(newThreadId, this.repository, this.branch, this.readOnly);
         newThread.handoffContext =
-          `This thread was handed off from parent thread ${oldThreadId}. ` +
+          `This thread was handed off from parent thread ${oldThreadId.id}. ` +
           `Parent thread summary: ${summary}\n\nGoal for this thread: ${goal}\n\n` +
           `You can use the GetThreadInfo and ReadThreadMessages tools to inspect the parent thread's ` +
           `messages if you need more detail than the summary provides.`;
-        this.threads.set(newThreadId, newThread);
+        this.threads.set(newThreadId.id, newThread);
         this.activeThreadId = newThreadId;
 
-        yield* logInfo(`[CodingAgent.handoff] Created new thread ${newThreadId} from parent ${oldThreadId}`);
+        yield* logInfo(`[CodingAgent.handoff] Created new thread ${newThreadId.id} from parent ${oldThreadId.id}`);
         return newThreadId;
       }),
     );

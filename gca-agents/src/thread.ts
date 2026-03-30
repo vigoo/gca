@@ -3,6 +3,8 @@ import { Effect } from "effect";
 import { logDebug, logInfo, logWarning } from "./log";
 import { ThreadAi } from "./thread-ai";
 
+export type ThreadId = { id: string };
+
 type ToolCall = { name: string; params: unknown; result: unknown };
 type Message =
   | { role: "user"; content: string }
@@ -10,7 +12,7 @@ type Message =
   | { role: "tool"; toolCalls: ToolCall[] };
 
 export class Thread {
-  readonly id: string;
+  readonly id: ThreadId;
   readonly repository: string;
   readonly branch: string;
   readonly readOnly: boolean;
@@ -20,16 +22,22 @@ export class Thread {
   handoffContext: string | undefined;
   private chat: Chat.Service | undefined;
 
-  constructor(id: string, repository: string, branch: string, readOnly: boolean = false) {
+  constructor(id: ThreadId, repository: string, branch: string, readOnly: boolean = false) {
     this.id = id;
     this.repository = repository;
     this.branch = branch;
     this.readOnly = readOnly;
-    console.info(`[Thread] Created thread ${id}, readOnly=${readOnly}`);
+    console.info(`[Thread] Created thread ${id.id}, readOnly=${readOnly}`);
   }
 
   get messageCount(): number {
     return this.messages.length;
+  }
+
+  get topic(): string | undefined {
+    const firstUser = this.messages.find((m) => m.role === "user");
+    if (!firstUser || firstUser.role !== "user") return undefined;
+    return firstUser.content.substring(0, 30);
   }
 
   getMessages(startIndex: number, endIndex: number): Message[] {
@@ -42,11 +50,11 @@ export class Thread {
   private initSession() {
     return Effect.gen(this, function* () {
       if (this.chat) {
-        yield* logDebug(`[Thread:${this.id}] Session already initialized`);
+        yield* logDebug(`[Thread:${this.id.id}] Session already initialized`);
         return;
       }
 
-      yield* logInfo(`[Thread:${this.id}] Initializing AI session`);
+      yield* logInfo(`[Thread:${this.id.id}] Initializing AI session`);
       let systemContent = this.readOnly
         ? `You are a helpful coding assistant. ` +
           `You are working on ${this.repository}'s ${this.branch} branch ` +
@@ -65,7 +73,7 @@ export class Thread {
           content: systemContent,
         },
       ]);
-      yield* logInfo(`[Thread:${this.id}] AI session initialized`);
+      yield* logInfo(`[Thread:${this.id.id}] AI session initialized`);
     });
   }
 
@@ -78,7 +86,7 @@ export class Thread {
       const threadAi = yield* ThreadAi;
 
       yield* logInfo(
-        `[Thread:${this.id}] Sending prompt: ${prompt.substring(0, 100)}...`,
+        `[Thread:${this.id.id}] Sending prompt: ${prompt.substring(0, 100)}...`,
       );
       this.messages.push({ role: "user", content: prompt });
 
@@ -87,16 +95,16 @@ export class Thread {
 
       for (let step = 0; step < MAX_STEPS; step++) {
         yield* logDebug(
-          `[Thread:${this.id}] generateText step ${step + 1}/${MAX_STEPS}`,
+          `[Thread:${this.id.id}] generateText step ${step + 1}/${MAX_STEPS}`,
         );
         const response = yield* threadAi.generateStep(this.chat!, currentPrompt);
 
         if (response.text.length > 0) {
           yield* logInfo(
-            `[Thread:${this.id}] Got text response, length=${response.text.length}`,
+            `[Thread:${this.id.id}] Got text response, length=${response.text.length}`,
           );
           yield* logDebug(
-            `[Thread:${this.id}] Response preview: ${response.text.substring(0, 200)}`,
+            `[Thread:${this.id.id}] Response preview: ${response.text.substring(0, 200)}`,
           );
           this.messages.push({ role: "assistant", content: response.text });
           return response.text;
@@ -104,7 +112,7 @@ export class Thread {
 
         if (response.toolCalls.length === 0) {
           yield* logInfo(
-            `[Thread:${this.id}] No text and no tool calls, finishing`,
+            `[Thread:${this.id.id}] No text and no tool calls, finishing`,
           );
           this.messages.push({ role: "assistant", content: "" });
           return "";
@@ -118,14 +126,14 @@ export class Thread {
         this.messages.push({ role: "tool", toolCalls: toolCallEntries });
 
         yield* logDebug(
-          `[Thread:${this.id}] Tool calls executed: ${response.toolCalls.map((tc) => tc.name).join(", ")}; looping back to model`,
+          `[Thread:${this.id.id}] Tool calls executed: ${response.toolCalls.map((tc) => tc.name).join(", ")}; looping back to model`,
         );
         // History is accumulated by Chat — send empty prompt to let the model
         // see the tool results and continue.
         currentPrompt = [];
       }
 
-      yield* logWarning(`[Thread:${this.id}] Reached max steps without text`);
+      yield* logWarning(`[Thread:${this.id.id}] Reached max steps without text`);
       this.messages.push({ role: "assistant", content: "" });
       return "";
     });

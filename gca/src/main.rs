@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use clap::Parser;
-use coding_agent_client::{CodingAgent, ThreadInfo};
+use coding_agent_client::{CodingAgent, HistoryEntry, ThreadId, ThreadInfo};
 use crossterm::{
     event::{
         self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind,
@@ -237,7 +237,10 @@ enum AgentEvent {
 
 fn spawn_log_stream(client: &CodingAgent, log_tx: mpsc::UnboundedSender<String>) {
     let base_url = CodingAgent::worker_service_url();
-    let auth_token = CodingAgent::auth_token();
+    let auth_token = match CodingAgent::auth_token() {
+        golem_client::Security::Bearer(token) => token,
+        golem_client::Security::Empty => String::new(),
+    };
     let agent_id = client.agent_id();
     let component_id = agent_id.component_id.0.to_string();
     let agent_name = agent_id.agent_id.clone();
@@ -369,8 +372,10 @@ enum AgentResponse {
     Prompt(String),
     Threads(Vec<ThreadInfo>),
     Archived(String),
-    Handoff(String),
+    Handoff(ThreadId),
+    NewThread(ThreadId),
     ActivatedThread,
+    History(Vec<HistoryEntry>),
     Err(String),
 }
 
@@ -378,6 +383,7 @@ enum Command {
     Prompt(String),
     ListThreads,
     ActivateThread,
+    NewThread,
     ArchiveThread,
     Handoff(String),
     Exit,
@@ -390,6 +396,8 @@ fn parse_command(input: &str) -> Command {
         Command::ListThreads
     } else if input == "/activateThread" {
         Command::ActivateThread
+    } else if input == "/newThread" {
+        Command::NewThread
     } else if input == "/archiveThread" {
         Command::ArchiveThread
     } else if let Some(goal) = input.strip_prefix("/handoff ") {
@@ -418,6 +426,47 @@ where
     });
 }
 
+fn spawn_fetch_history(
+    app: &mut App,
+    client: &Arc<CodingAgent>,
+    resp_tx: &mpsc::UnboundedSender<AgentResponse>,
+) {
+    app.messages.push(Message::Pending(0));
+    app.pending = true;
+    app.auto_scroll = true;
+    spawn_agent(client, resp_tx, |c| {
+        Box::pin(async move {
+            match c.get_history().await {
+                Ok(h) => AgentResponse::History(h),
+                Err(e) => AgentResponse::Err(e.to_string()),
+            }
+        })
+    });
+}
+
+fn rebuild_messages_from_history(history: Vec<HistoryEntry>) -> Vec<Message> {
+    history
+        .into_iter()
+        .map(|entry| match entry {
+            HistoryEntry::User(text) => Message::User(text),
+            HistoryEntry::Assistant(text) => {
+                let lines = render_markdown(&text);
+                Message::Agent(RenderedMarkdown {
+                    _source: text,
+                    lines,
+                })
+            }
+        })
+        .collect()
+}
+
+fn thread_display_name(info: &ThreadInfo) -> &str {
+    info.summary
+        .as_deref()
+        .or(info.topic.as_deref())
+        .unwrap_or("new thread")
+}
+
 async fn run_app(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     app: &mut App,
@@ -427,6 +476,9 @@ async fn run_app(
     let (log_tx, mut log_rx) = mpsc::unbounded_channel::<String>();
 
     spawn_log_stream(&client, log_tx);
+
+    // Fetch history for the initial active thread
+    spawn_fetch_history(app, &client, &resp_tx);
 
     loop {
         terminal.draw(|f| ui(f, app))?;
@@ -477,11 +529,11 @@ async fn run_app(
                             "Found {count} threads ({active_count} active)"
                         )));
                         for t in &threads {
-                            let summary = t.summary.as_deref().unwrap_or("(no summary)");
+                            let display = thread_display_name(t);
                             let status = if t.archived { " [archived]" } else { "" };
                             app.messages.push(Message::System(format!(
-                                "  {}{status} - {summary}",
-                                t.id
+                                "  {}{status} - {display}",
+                                t.id.id
                             )));
                         }
                     }
@@ -503,16 +555,27 @@ async fn run_app(
                         })
                     });
                 }
-                AgentResponse::Handoff(result) => {
-                    let rendered = render_markdown(&result);
-                    app.messages.push(Message::Agent(RenderedMarkdown {
-                        _source: result,
-                        lines: rendered,
-                    }));
+                AgentResponse::Handoff(thread_id) => {
+                    app.messages.push(Message::System(format!(
+                        "Handed off to thread: {}",
+                        thread_id.id
+                    )));
+                    spawn_fetch_history(app, &client, &resp_tx);
+                }
+                AgentResponse::NewThread(thread_id) => {
+                    app.messages.push(Message::System(format!(
+                        "New thread created: {}",
+                        thread_id.id
+                    )));
+                    spawn_fetch_history(app, &client, &resp_tx);
                 }
                 AgentResponse::ActivatedThread => {
                     app.messages
                         .push(Message::System("Thread activated.".to_string()));
+                    spawn_fetch_history(app, &client, &resp_tx);
+                }
+                AgentResponse::History(history) => {
+                    app.messages = rebuild_messages_from_history(history);
                 }
                 AgentResponse::Err(e) => {
                     app.messages.push(Message::Error(e));
@@ -549,7 +612,7 @@ async fn run_app(
                             if let Some(thread) = selected {
                                 app.messages.push(Message::System(format!(
                                     "Activating thread: {}",
-                                    thread.id
+                                    thread.id.id
                                 )));
                                 app.messages.push(Message::Pending(0));
                                 app.pending = true;
@@ -701,6 +764,21 @@ fn handle_command(
                 })
             });
         }
+        Command::NewThread => {
+            app.messages
+                .push(Message::User("/newThread".to_string()));
+            app.messages.push(Message::Pending(0));
+            app.pending = true;
+            app.auto_scroll = true;
+            spawn_agent(client, resp_tx, |c| {
+                Box::pin(async move {
+                    match c.new_thread().await {
+                        Ok(t) => AgentResponse::NewThread(t),
+                        Err(e) => AgentResponse::Err(e.to_string()),
+                    }
+                })
+            });
+        }
         Command::ArchiveThread => {
             app.messages
                 .push(Message::User("/archiveThread".to_string()));
@@ -725,7 +803,7 @@ fn handle_command(
             spawn_agent(client, resp_tx, move |c| {
                 Box::pin(async move {
                     match c.handoff(goal).await {
-                        Ok(r) => AgentResponse::Handoff(r),
+                        Ok(thread_id) => AgentResponse::Handoff(thread_id),
                         Err(e) => AgentResponse::Err(e.to_string()),
                     }
                 })
@@ -856,11 +934,11 @@ fn ui(f: &mut Frame, app: &mut App) {
             .threads
             .iter()
             .map(|t| {
-                let summary = t.summary.as_deref().unwrap_or("(no summary)");
+                let display = thread_display_name(t);
                 ListItem::new(Line::from(vec![
-                    Span::styled(&t.id, Style::default().fg(Color::Yellow)),
+                    Span::styled(&t.id.id, Style::default().fg(Color::Yellow)),
                     Span::raw(" - "),
-                    Span::styled(summary, Style::default().fg(Color::White)),
+                    Span::styled(display, Style::default().fg(Color::White)),
                 ]))
             })
             .collect();
