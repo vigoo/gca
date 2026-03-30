@@ -43,6 +43,7 @@ class GitError extends Data.TaggedError("GitError")<{
 type CodingAgentConfig = {
   openaiApiKey: Secret<string>;
   exaApiKey: Secret<string>;
+  hostHttpPort: number;
 };
 
 @agent()
@@ -93,12 +94,13 @@ export class CodingAgent extends BaseAgent {
           `[CodingAgent.sendPrompt] Sending prompt to thread ${this.activeThreadId.id}`,
         );
         const exaKey = this.config.value.exaApiKey.get();
+        const hostHttpPort = this.config.value.hostHttpPort;
         const threadAccessor = (id: string) => this.threads.get(id);
         const response = yield* thread
           .send(prompt)
           .pipe(
             Effect.provide(this.makeModelLayer(apiKey)),
-            Effect.provide(makeThreadAiLayer(exaKey, this.readOnly, threadAccessor)),
+            Effect.provide(makeThreadAiLayer(exaKey, this.readOnly, threadAccessor, hostHttpPort)),
           );
         yield* logInfo(
           `[CodingAgent.sendPrompt] Got response, length=${response.length}`,
@@ -181,6 +183,7 @@ export class CodingAgent extends BaseAgent {
 
         const apiKey = this.config.value.openaiApiKey.get();
         const exaKey = this.config.value.exaApiKey.get();
+        const hostHttpPort = this.config.value.hostHttpPort;
         const threadAccessor = (id: string) => this.threads.get(id);
 
         yield* logInfo(`[CodingAgent.archiveThread] Archiving thread ${this.activeThreadId.id}`);
@@ -189,7 +192,7 @@ export class CodingAgent extends BaseAgent {
           const threadAi = yield* ThreadAi;
           return yield* threadAi.generateSummary(thread.messages);
         }).pipe(
-          Effect.provide(makeThreadAiLayer(exaKey, this.readOnly, threadAccessor)),
+          Effect.provide(makeThreadAiLayer(exaKey, this.readOnly, threadAccessor, hostHttpPort)),
           Effect.provide(this.makeModelLayer(apiKey)),
         );
 
@@ -218,6 +221,7 @@ export class CodingAgent extends BaseAgent {
 
         const apiKey = this.config.value.openaiApiKey.get();
         const exaKey = this.config.value.exaApiKey.get();
+        const hostHttpPort = this.config.value.hostHttpPort;
         const threadAccessor = (id: string) => this.threads.get(id);
 
         yield* logInfo(`[CodingAgent.handoff] Handing off from thread ${oldThreadId.id}`);
@@ -226,7 +230,7 @@ export class CodingAgent extends BaseAgent {
           const threadAi = yield* ThreadAi;
           return yield* threadAi.generateSummary(thread.messages);
         }).pipe(
-          Effect.provide(makeThreadAiLayer(exaKey, this.readOnly, threadAccessor)),
+          Effect.provide(makeThreadAiLayer(exaKey, this.readOnly, threadAccessor, hostHttpPort)),
           Effect.provide(this.makeModelLayer(apiKey)),
         );
 

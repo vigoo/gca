@@ -1,11 +1,15 @@
 use std::future::Future;
 use std::io;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
 use clap::Parser;
 use coding_agent_client::{CodingAgent, HistoryEntry, ThreadId, ThreadInfo};
+
+mod host_run;
+mod http_server;
 use crossterm::{
     event::{
         self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind,
@@ -37,6 +41,12 @@ struct Cli {
     /// Readonly mode (uses phantom agent)
     #[arg(long)]
     readonly: bool,
+    /// Root directory where Golem stores agent filesystems
+    #[arg(long)]
+    agent_filesystem_root: Option<PathBuf>,
+    /// Root directory for mirrored agent filesystem
+    #[arg(long)]
+    mirror_root: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -89,6 +99,7 @@ enum Message {
     Error(String),
     Pending(usize),
     LogEvent(String),
+    HostRun(String),
 }
 
 struct ThreadSelector {
@@ -172,6 +183,38 @@ impl App {
     }
 }
 
+async fn resolve_environment_id(app_name: &str, env_name: &str) -> anyhow::Result<String> {
+    let base_url = CodingAgent::worker_service_url();
+    let auth_token = CodingAgent::auth_token();
+    let client = reqwest_middleware::ClientWithMiddleware::from(
+        reqwest_middleware::reqwest::Client::builder().build().unwrap(),
+    );
+    let context = golem_client::Context {
+        client,
+        base_url,
+        security_token: auth_token,
+    };
+    let api = golem_client::api::RegistryServiceClientLive { context };
+    let page = golem_client::api::RegistryServiceClient::list_visible_environments(
+        &api,
+        None,
+        Some(app_name),
+        Some(env_name),
+    )
+    .await
+    .map_err(|e| anyhow::anyhow!("Failed to list environments: {e}"))?;
+
+    let env = page
+        .values
+        .into_iter()
+        .find(|e| e.environment.name.0 == env_name)
+        .ok_or_else(|| {
+            anyhow::anyhow!("Environment '{env_name}' not found for app '{app_name}'")
+        })?;
+
+    Ok(env.environment.id.0.to_string())
+}
+
 fn prompt_input(question: &str) -> String {
     eprint!("{question}: ");
     let mut input = String::new();
@@ -190,17 +233,53 @@ async fn main() -> anyhow::Result<()> {
         .unwrap_or_else(|| prompt_input("Repository URL"));
     let branch = cli.branch.unwrap_or_else(|| prompt_input("Branch name"));
 
+    let app_name = "gca-agents";
+    let env_name = "local";
+
     coding_agent_client::configure(
         golem_client::bridge::GolemServer::Local,
-        "gca-agents",
-        "local",
+        app_name,
+        env_name,
     );
 
-    let client = if cli.readonly {
-        CodingAgent::new_phantom(repo.clone(), branch.clone()).await?
+    // Resolve environment name to environment ID for filesystem path construction
+    let env_id = resolve_environment_id(app_name, env_name).await?;
+
+    // Start HTTP server for host-side command execution
+    let (host_run_tx, host_run_rx) = mpsc::unbounded_channel::<String>();
+    let http_handle = if let (Some(agent_fs_root), Some(mirror_root)) =
+        (cli.agent_filesystem_root, cli.mirror_root)
+    {
+        let handle = http_server::start(
+            http_server::ServerConfig {
+                agent_filesystem_root: agent_fs_root,
+                mirror_root,
+                env_id: env_id.clone(),
+            },
+            host_run_tx,
+        )
+        .await?;
+        Some(handle)
     } else {
-        CodingAgent::get(repo.clone(), branch.clone()).await?
+        None
     };
+
+    let host_http_port = http_handle.as_ref().map(|h| h.port() as f64);
+
+    let client = if cli.readonly {
+        CodingAgent::new_phantom_with_config(repo.clone(), branch.clone(), host_http_port).await?
+    } else {
+        CodingAgent::get_with_config(repo.clone(), branch.clone(), host_http_port).await?
+    };
+
+    // Bind agent identity to the HTTP server
+    if let Some(ref handle) = http_handle {
+        let agent_id = client.agent_id();
+        handle.set_agent(
+            &agent_id.component_id.0.to_string(),
+            &agent_id.agent_id,
+        )?;
+    }
 
     let mut app = App::new(repo, branch);
 
@@ -211,7 +290,7 @@ async fn main() -> anyhow::Result<()> {
     let mut terminal = Terminal::new(backend)?;
 
     let client = Arc::new(client);
-    let result = run_app(&mut terminal, &mut app, client).await;
+    let result = run_app(&mut terminal, &mut app, client, host_run_rx).await;
 
     disable_raw_mode()?;
     execute!(
@@ -471,6 +550,7 @@ async fn run_app(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     app: &mut App,
     client: Arc<CodingAgent>,
+    mut host_run_rx: mpsc::UnboundedReceiver<String>,
 ) -> anyhow::Result<()> {
     let (resp_tx, mut resp_rx) = mpsc::unbounded_channel::<AgentResponse>();
     let (log_tx, mut log_rx) = mpsc::unbounded_channel::<String>();
@@ -483,7 +563,7 @@ async fn run_app(
     loop {
         terminal.draw(|f| ui(f, app))?;
 
-        // Drain incoming log events while pending
+        // Drain incoming log events and host run output while pending
         if app.pending {
             while let Ok(log_line) = log_rx.try_recv() {
                 // Insert log events before the Pending spinner
@@ -494,12 +574,20 @@ async fn run_app(
                     app.messages.push(Message::LogEvent(log_line));
                 }
             }
+            while let Ok(run_line) = host_run_rx.try_recv() {
+                let insert_pos = app.messages.len().saturating_sub(1);
+                if matches!(app.messages.last(), Some(Message::Pending(_))) {
+                    app.messages.insert(insert_pos, Message::HostRun(run_line));
+                } else {
+                    app.messages.push(Message::HostRun(run_line));
+                }
+            }
         }
 
         // Check for completed agent responses
         while let Ok(response) = resp_rx.try_recv() {
-            // Remove log events and pending spinner
-            app.messages.retain(|m| !matches!(m, Message::LogEvent(_) | Message::Pending(_)));
+            // Remove log events, host run output, and pending spinner
+            app.messages.retain(|m| !matches!(m, Message::LogEvent(_) | Message::HostRun(_) | Message::Pending(_)));
             app.pending = false;
             app.auto_scroll = true;
 
@@ -658,6 +746,9 @@ async fn run_app(
                                 continue;
                             }
                             handle_command(app, &client, &resp_tx, &trimmed);
+                        }
+                        KeyCode::Char('c') if key.modifiers.contains(event::KeyModifiers::CONTROL) => {
+                            app.should_quit = true;
                         }
                         KeyCode::Char(c) => {
                             app.input.push(c);
@@ -874,6 +965,12 @@ fn ui(f: &mut Frame, app: &mut App) {
                 lines.push(Line::styled(
                     text.clone(),
                     Style::default().fg(Color::DarkGray),
+                ));
+            }
+            Message::HostRun(text) => {
+                lines.push(Line::styled(
+                    text.clone(),
+                    Style::default().fg(Color::Yellow),
                 ));
             }
             Message::Pending(tick) => {

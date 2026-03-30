@@ -153,6 +153,42 @@ const RunPipeline = Tool.make("RunPipeline", {
   failureMode: "return" as const,
 });
 
+const RunHostCommand = Tool.make("RunHostCommand", {
+  description:
+    "Run a command on the host machine. The command is executed in a mirrored copy of the agent's filesystem. " +
+    "Only whitelisted commands are allowed (e.g. cargo, and executables under target/). " +
+    "Returns a filename that can be passed to ReadHostCommandOutput to retrieve the result.",
+  parameters: {
+    command: Schema.String,
+    args: Schema.Array(Schema.String),
+    envVars: Schema.NullOr(Schema.Array(Schema.Struct({ name: Schema.String, value: Schema.String }))),
+    workingDir: Schema.NullOr(Schema.String),
+    timeoutSecs: Schema.NullOr(Schema.Number),
+  },
+  success: Schema.Struct({
+    filename: Schema.String,
+    exitCode: Schema.Number,
+    sizeBytes: Schema.Number,
+    sizeLines: Schema.Number,
+  }),
+  failure: Schema.Struct({ message: Schema.String }),
+  failureMode: "return" as const,
+});
+
+const ReadHostCommandOutput = Tool.make("ReadHostCommandOutput", {
+  description:
+    "Read the output of a previously executed host command. Pass the filename returned by RunHostCommand. " +
+    "Optionally specify 1-indexed line_start/line_end to read a slice of the output.",
+  parameters: {
+    filename: Schema.String,
+    lineStart: Schema.NullOr(Schema.Number),
+    lineEnd: Schema.NullOr(Schema.Number),
+  },
+  success: Schema.String,
+  failure: Schema.Struct({ message: Schema.String }),
+  failureMode: "return" as const,
+}).annotate(Tool.Readonly, true);
+
 const GetThreadInfo = Tool.make("GetThreadInfo", {
   description:
     "Get information about a thread by its ID, including parent/handed-off threads. " +
@@ -198,6 +234,8 @@ export const CodingToolkit = Toolkit.make(
   ReplaceInFile,
   WebSearch,
   RunPipeline,
+  RunHostCommand,
+  ReadHostCommandOutput,
   GetThreadInfo,
   ReadThreadMessages,
 );
@@ -207,6 +245,8 @@ export const ReadOnlyCodingToolkit = Toolkit.make(
   ReadFile,
   WebSearch,
   ReadOnlyRunPipeline,
+  RunHostCommand,
+  ReadHostCommandOutput,
   GetThreadInfo,
   ReadThreadMessages,
 );
@@ -431,6 +471,103 @@ const handleRunPipeline = (readOnly: boolean) => (params: { command: string; cwd
     return result;
   });
 
+const handleRunHostCommand = (hostBaseUrl: string) => (params: {
+  command: string;
+  args: readonly string[];
+  envVars: readonly { readonly name: string; readonly value: string }[] | null;
+  workingDir: string | null;
+  timeoutSecs: number | null;
+}) =>
+  Effect.gen(function* () {
+    yield* logDebug(
+      `[Tool:RunHostCommand] command=${params.command}, args=${JSON.stringify(params.args)}`,
+    );
+    const body: Record<string, unknown> = {
+      command: params.command,
+      args: params.args,
+      env_vars: (params.envVars ?? []).map((e) => [e.name, e.value]),
+      timeout_secs: params.timeoutSecs ?? 60,
+    };
+    if (params.workingDir) body.working_dir = params.workingDir;
+
+    const res = yield* Effect.tryPromise({
+      try: () =>
+        fetch(`${hostBaseUrl}/run`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        }),
+      catch: (e) => ({ message: String(e) }),
+    });
+
+    if (!res.ok) {
+      const text = yield* Effect.tryPromise({
+        try: () => res.text(),
+        catch: (e) => ({ message: String(e) }),
+      });
+      return yield* Effect.fail({ message: `Host HTTP error ${res.status}: ${text}` });
+    }
+
+    const data = yield* Effect.tryPromise({
+      try: () =>
+        res.json() as Promise<{
+          filename: string;
+          exit_code: number;
+          size_bytes: number;
+          size_lines: number;
+        }>,
+      catch: (e) => ({ message: String(e) }),
+    });
+
+    const result = {
+      filename: data.filename,
+      exitCode: data.exit_code,
+      sizeBytes: data.size_bytes,
+      sizeLines: data.size_lines,
+    };
+    yield* logDebug(
+      `[Tool:RunHostCommand] exitCode=${result.exitCode}, file=${result.filename}, lines=${result.sizeLines}`,
+    );
+    return result;
+  });
+
+const handleReadHostCommandOutput = (hostBaseUrl: string) => (params: {
+  filename: string;
+  lineStart: number | null;
+  lineEnd: number | null;
+}) =>
+  Effect.gen(function* () {
+    yield* logDebug(
+      `[Tool:ReadHostCommandOutput] filename=${params.filename}, lineStart=${params.lineStart}, lineEnd=${params.lineEnd}`,
+    );
+    const queryParams = new URLSearchParams({ filename: params.filename });
+    if (params.lineStart !== null) queryParams.set("line_start", String(params.lineStart));
+    if (params.lineEnd !== null) queryParams.set("line_end", String(params.lineEnd));
+
+    const res = yield* Effect.tryPromise({
+      try: () =>
+        fetch(`${hostBaseUrl}/read-output?${queryParams.toString()}`),
+      catch: (e) => ({ message: String(e) }),
+    });
+
+    if (!res.ok) {
+      const text = yield* Effect.tryPromise({
+        try: () => res.text(),
+        catch: (e) => ({ message: String(e) }),
+      });
+      return yield* Effect.fail({ message: `Host HTTP error ${res.status}: ${text}` });
+    }
+
+    const result = yield* Effect.tryPromise({
+      try: () => res.text(),
+      catch: (e) => ({ message: String(e) }),
+    });
+    yield* logDebug(
+      `[Tool:ReadHostCommandOutput] returned ${result.length} chars`,
+    );
+    return result;
+  });
+
 const handleGetThreadInfo = (threadAccessor: ThreadAccessor) => (params: { threadId: string }) =>
   Effect.gen(function* () {
     yield* logDebug(`[Tool:GetThreadInfo] threadId=${params.threadId}`);
@@ -467,22 +604,32 @@ const handleReadThreadMessages = (threadAccessor: ThreadAccessor) => (params: { 
 // Layer constructors
 // ---------------------------------------------------------------------------
 
-export const makeCodingToolkitLayer = (exaApiKey: string, threadAccessor: ThreadAccessor) => CodingToolkit.toLayer({
-  ListFiles: handleListFiles,
-  ReadFile: handleReadFile,
-  WriteFile: handleWriteFile,
-  ReplaceInFile: handleReplaceInFile,
-  WebSearch: handleWebSearch(exaApiKey),
-  RunPipeline: handleRunPipeline(false),
-  GetThreadInfo: handleGetThreadInfo(threadAccessor),
-  ReadThreadMessages: handleReadThreadMessages(threadAccessor),
-});
+export const makeCodingToolkitLayer = (exaApiKey: string, threadAccessor: ThreadAccessor, hostHttpPort: number) => {
+  const hostBaseUrl = `http://localhost:${hostHttpPort}`;
+  return CodingToolkit.toLayer({
+    ListFiles: handleListFiles,
+    ReadFile: handleReadFile,
+    WriteFile: handleWriteFile,
+    ReplaceInFile: handleReplaceInFile,
+    WebSearch: handleWebSearch(exaApiKey),
+    RunPipeline: handleRunPipeline(false),
+    RunHostCommand: handleRunHostCommand(hostBaseUrl),
+    ReadHostCommandOutput: handleReadHostCommandOutput(hostBaseUrl),
+    GetThreadInfo: handleGetThreadInfo(threadAccessor),
+    ReadThreadMessages: handleReadThreadMessages(threadAccessor),
+  });
+};
 
-export const makeReadOnlyCodingToolkitLayer = (exaApiKey: string, threadAccessor: ThreadAccessor) => ReadOnlyCodingToolkit.toLayer({
-  ListFiles: handleListFiles,
-  ReadFile: handleReadFile,
-  WebSearch: handleWebSearch(exaApiKey),
-  RunPipeline: handleRunPipeline(true),
-  GetThreadInfo: handleGetThreadInfo(threadAccessor),
-  ReadThreadMessages: handleReadThreadMessages(threadAccessor),
-});
+export const makeReadOnlyCodingToolkitLayer = (exaApiKey: string, threadAccessor: ThreadAccessor, hostHttpPort: number) => {
+  const hostBaseUrl = `http://localhost:${hostHttpPort}`;
+  return ReadOnlyCodingToolkit.toLayer({
+    ListFiles: handleListFiles,
+    ReadFile: handleReadFile,
+    WebSearch: handleWebSearch(exaApiKey),
+    RunPipeline: handleRunPipeline(true),
+    RunHostCommand: handleRunHostCommand(hostBaseUrl),
+    ReadHostCommandOutput: handleReadHostCommandOutput(hostBaseUrl),
+    GetThreadInfo: handleGetThreadInfo(threadAccessor),
+    ReadThreadMessages: handleReadThreadMessages(threadAccessor),
+  });
+};

@@ -45,21 +45,21 @@ function normalize(response: {
   };
 }
 
-export const makeThreadAiLayer = (exaApiKey: string, readOnly: boolean, threadAccessor: ThreadAccessor) =>
+export const makeThreadAiLayer = (exaApiKey: string, readOnly: boolean, threadAccessor: ThreadAccessor, hostHttpPort: number) =>
   Layer.succeed(ThreadAi, {
     generateStep: readOnly
       ? (chat, prompt) =>
           chat
             .generateText({ prompt, toolkit: ReadOnlyCodingToolkit })
             .pipe(
-              Effect.provide(makeReadOnlyCodingToolkitLayer(exaApiKey, threadAccessor)),
+              Effect.provide(makeReadOnlyCodingToolkitLayer(exaApiKey, threadAccessor, hostHttpPort)),
               Effect.map(normalize),
             )
       : (chat, prompt) =>
           chat
             .generateText({ prompt, toolkit: CodingToolkit })
             .pipe(
-              Effect.provide(makeCodingToolkitLayer(exaApiKey, threadAccessor)),
+              Effect.provide(makeCodingToolkitLayer(exaApiKey, threadAccessor, hostHttpPort)),
               Effect.map(normalize),
             ),
     generateSummary: (messages) =>
