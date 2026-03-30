@@ -9,7 +9,7 @@ use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{mpsc, OnceCell};
+use tokio::sync::{OnceCell, mpsc};
 
 use crate::host_run;
 
@@ -100,14 +100,11 @@ async fn handle_run(
     State(state): State<Arc<AppState>>,
     Json(req): Json<RunRequest>,
 ) -> Result<Json<RunResponse>, (StatusCode, String)> {
-    let agent = state
-        .agent
-        .get()
-        .ok_or_else(|| {
-            let msg = "Agent not bound yet".to_string();
-            let _ = state.output_tx.send(format!("[host-run error] {msg}"));
-            (StatusCode::SERVICE_UNAVAILABLE, msg)
-        })?;
+    let agent = state.agent.get().ok_or_else(|| {
+        let msg = "Agent not bound yet".to_string();
+        let _ = state.output_tx.send(format!("[host-run error] {msg}"));
+        (StatusCode::SERVICE_UNAVAILABLE, msg)
+    })?;
 
     let _ = state.output_tx.send(format!(
         "[host-run] Mirroring agent filesystem to {}",
@@ -147,7 +144,10 @@ async fn handle_run(
         if msg.contains("not in the whitelist") {
             (StatusCode::FORBIDDEN, msg)
         } else {
-            (StatusCode::INTERNAL_SERVER_ERROR, format!("Run failed: {msg}"))
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Run failed: {msg}"),
+            )
         }
     })?;
 

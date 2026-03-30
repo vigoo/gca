@@ -29,7 +29,9 @@ pub fn check_whitelist(command: &str) -> anyhow::Result<()> {
         return Ok(());
     }
 
-    bail!("Command {command:?} is not in the whitelist. Allowed: `cargo` or commands under `target/`.")
+    bail!(
+        "Command {command:?} is not in the whitelist. Allowed: `cargo` or commands under `target/`."
+    )
 }
 
 /// Construct the agent filesystem source path:
@@ -143,10 +145,7 @@ pub async fn run_command(
     // Commands with a path component are resolved relative to the mirror root;
     // bare command names (like `cargo`) are executed via PATH.
     let resolved_command = if command.contains('/') || command.contains('\\') {
-        mirror_root
-            .join(command)
-            .to_string_lossy()
-            .into_owned()
+        mirror_root.join(command).to_string_lossy().into_owned()
     } else {
         command.to_string()
     };
@@ -197,8 +196,12 @@ pub async fn run_command(
             collected_lines.push(line);
         }
 
-        stdout_task.await.map_err(|e| anyhow!("stdout reader panicked: {e}"))?;
-        stderr_task.await.map_err(|e| anyhow!("stderr reader panicked: {e}"))?;
+        stdout_task
+            .await
+            .map_err(|e| anyhow!("stdout reader panicked: {e}"))?;
+        stderr_task
+            .await
+            .map_err(|e| anyhow!("stderr reader panicked: {e}"))?;
 
         let status = child.wait().await?;
 

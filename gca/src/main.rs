@@ -12,8 +12,7 @@ mod host_run;
 mod http_server;
 use crossterm::{
     event::{
-        self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind,
-        MouseEventKind,
+        self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, MouseEventKind,
     },
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
@@ -124,7 +123,11 @@ impl ThreadSelector {
             return;
         }
         let i = self.list_state.selected().map_or(0, |i| {
-            if i >= self.threads.len() - 1 { 0 } else { i + 1 }
+            if i >= self.threads.len() - 1 {
+                0
+            } else {
+                i + 1
+            }
         });
         self.list_state.select(Some(i));
     }
@@ -144,9 +147,7 @@ impl ThreadSelector {
     }
 
     fn selected_thread(&self) -> Option<&ThreadInfo> {
-        self.list_state
-            .selected()
-            .and_then(|i| self.threads.get(i))
+        self.list_state.selected().and_then(|i| self.threads.get(i))
     }
 }
 
@@ -187,7 +188,9 @@ async fn resolve_environment_id(app_name: &str, env_name: &str) -> anyhow::Resul
     let base_url = CodingAgent::worker_service_url();
     let auth_token = CodingAgent::auth_token();
     let client = reqwest_middleware::ClientWithMiddleware::from(
-        reqwest_middleware::reqwest::Client::builder().build().unwrap(),
+        reqwest_middleware::reqwest::Client::builder()
+            .build()
+            .unwrap(),
     );
     let context = golem_client::Context {
         client,
@@ -236,11 +239,7 @@ async fn main() -> anyhow::Result<()> {
     let app_name = "gca-agents";
     let env_name = "local";
 
-    coding_agent_client::configure(
-        golem_client::bridge::GolemServer::Local,
-        app_name,
-        env_name,
-    );
+    coding_agent_client::configure(golem_client::bridge::GolemServer::Local, app_name, env_name);
 
     // Resolve environment name to environment ID for filesystem path construction
     let env_id = resolve_environment_id(app_name, env_name).await?;
@@ -275,10 +274,7 @@ async fn main() -> anyhow::Result<()> {
     // Bind agent identity to the HTTP server
     if let Some(ref handle) = http_handle {
         let agent_id = client.agent_id();
-        handle.set_agent(
-            &agent_id.component_id.0.to_string(),
-            &agent_id.agent_id,
-        )?;
+        handle.set_agent(&agent_id.component_id.0.to_string(), &agent_id.agent_id)?;
     }
 
     let mut app = App::new(repo, branch);
@@ -305,13 +301,38 @@ async fn main() -> anyhow::Result<()> {
 #[derive(Debug, Clone, serde::Deserialize)]
 #[allow(dead_code)]
 enum AgentEvent {
-    StdOut { timestamp: serde_json::Value, bytes: Vec<u8> },
-    StdErr { timestamp: serde_json::Value, bytes: Vec<u8> },
-    Log { timestamp: serde_json::Value, level: String, context: String, message: String },
-    InvocationStart { timestamp: serde_json::Value, function: String, idempotency_key: serde_json::Value },
-    InvocationFinished { timestamp: serde_json::Value, function: String, idempotency_key: serde_json::Value },
-    PluginError { timestamp: serde_json::Value, plugin_name: String, message: String },
-    ClientLagged { number_of_missed_messages: u64 },
+    StdOut {
+        timestamp: serde_json::Value,
+        bytes: Vec<u8>,
+    },
+    StdErr {
+        timestamp: serde_json::Value,
+        bytes: Vec<u8>,
+    },
+    Log {
+        timestamp: serde_json::Value,
+        level: String,
+        context: String,
+        message: String,
+    },
+    InvocationStart {
+        timestamp: serde_json::Value,
+        function: String,
+        idempotency_key: serde_json::Value,
+    },
+    InvocationFinished {
+        timestamp: serde_json::Value,
+        function: String,
+        idempotency_key: serde_json::Value,
+    },
+    PluginError {
+        timestamp: serde_json::Value,
+        plugin_name: String,
+        message: String,
+    },
+    ClientLagged {
+        number_of_missed_messages: u64,
+    },
 }
 
 fn spawn_log_stream(client: &CodingAgent, log_tx: mpsc::UnboundedSender<String>) {
@@ -326,7 +347,9 @@ fn spawn_log_stream(client: &CodingAgent, log_tx: mpsc::UnboundedSender<String>)
 
     tokio::spawn(async move {
         loop {
-            match connect_log_stream(&base_url, &auth_token, &component_id, &agent_name, &log_tx).await {
+            match connect_log_stream(&base_url, &auth_token, &component_id, &agent_name, &log_tx)
+                .await
+            {
                 Ok(()) => break,
                 Err(_) => {
                     tokio::time::sleep(Duration::from_secs(1)).await;
@@ -347,7 +370,8 @@ async fn connect_log_stream(
 
     let mut url = base_url.clone();
     let ws_scheme = if url.scheme() == "http" { "ws" } else { "wss" };
-    url.set_scheme(ws_scheme).map_err(|()| anyhow::anyhow!("Failed to set ws scheme"))?;
+    url.set_scheme(ws_scheme)
+        .map_err(|()| anyhow::anyhow!("Failed to set ws scheme"))?;
     url.path_segments_mut()
         .map_err(|()| anyhow::anyhow!("Failed to set url path"))?
         .push("v1")
@@ -358,14 +382,12 @@ async fn connect_log_stream(
         .push("connect");
 
     let mut request = url.to_string().into_client_request()?;
-    request.headers_mut().insert(
-        "Authorization",
-        format!("Bearer {auth_token}").parse()?,
-    );
+    request
+        .headers_mut()
+        .insert("Authorization", format!("Bearer {auth_token}").parse()?);
 
-    let (ws_stream, _) = tokio_tungstenite::connect_async_tls_with_config(
-        request, None, false, None,
-    ).await?;
+    let (ws_stream, _) =
+        tokio_tungstenite::connect_async_tls_with_config(request, None, false, None).await?;
 
     let (mut write, read) = ws_stream.split();
 
@@ -393,7 +415,9 @@ async fn connect_log_stream(
         loop {
             interval.tick().await;
             if write
-                .send(WsMessage::Ping(Bytes::from(cnt.to_ne_bytes().to_vec()).into()))
+                .send(WsMessage::Ping(
+                    Bytes::from(cnt.to_ne_bytes().to_vec()).into(),
+                ))
                 .await
                 .is_err()
             {
@@ -423,13 +447,26 @@ fn format_agent_event(event: &AgentEvent) -> String {
     match event {
         AgentEvent::StdOut { bytes, .. } => {
             let s = String::from_utf8_lossy(bytes);
-            if s.trim().is_empty() { String::new() } else { format!("[stdout] {}", s.trim()) }
+            if s.trim().is_empty() {
+                String::new()
+            } else {
+                format!("[stdout] {}", s.trim())
+            }
         }
         AgentEvent::StdErr { bytes, .. } => {
             let s = String::from_utf8_lossy(bytes);
-            if s.trim().is_empty() { String::new() } else { format!("[stderr] {}", s.trim()) }
+            if s.trim().is_empty() {
+                String::new()
+            } else {
+                format!("[stderr] {}", s.trim())
+            }
         }
-        AgentEvent::Log { level, context, message, .. } => {
+        AgentEvent::Log {
+            level,
+            context,
+            message,
+            ..
+        } => {
             format!("[{level:?}] [{context}] {message}")
         }
         AgentEvent::InvocationStart { function, .. } => {
@@ -438,10 +475,16 @@ fn format_agent_event(event: &AgentEvent) -> String {
         AgentEvent::InvocationFinished { function, .. } => {
             format!("[invoke] FINISHED {function}")
         }
-        AgentEvent::PluginError { plugin_name, message, .. } => {
+        AgentEvent::PluginError {
+            plugin_name,
+            message,
+            ..
+        } => {
             format!("[plugin:{plugin_name}] {message}")
         }
-        AgentEvent::ClientLagged { number_of_missed_messages } => {
+        AgentEvent::ClientLagged {
+            number_of_missed_messages,
+        } => {
             format!("[stream] missed {number_of_missed_messages} messages")
         }
     }
@@ -587,7 +630,12 @@ async fn run_app(
         // Check for completed agent responses
         while let Ok(response) = resp_rx.try_recv() {
             // Remove log events, host run output, and pending spinner
-            app.messages.retain(|m| !matches!(m, Message::LogEvent(_) | Message::HostRun(_) | Message::Pending(_)));
+            app.messages.retain(|m| {
+                !matches!(
+                    m,
+                    Message::LogEvent(_) | Message::HostRun(_) | Message::Pending(_)
+                )
+            });
             app.pending = false;
             app.auto_scroll = true;
 
@@ -602,8 +650,7 @@ async fn run_app(
                 AgentResponse::Threads(threads) => {
                     if app.select_thread_on_list {
                         app.select_thread_on_list = false;
-                        let active: Vec<_> =
-                            threads.into_iter().filter(|t| !t.archived).collect();
+                        let active: Vec<_> = threads.into_iter().filter(|t| !t.archived).collect();
                         if active.is_empty() {
                             app.messages
                                 .push(Message::System("No active threads.".to_string()));
@@ -747,7 +794,9 @@ async fn run_app(
                             }
                             handle_command(app, &client, &resp_tx, &trimmed);
                         }
-                        KeyCode::Char('c') if key.modifiers.contains(event::KeyModifiers::CONTROL) => {
+                        KeyCode::Char('c')
+                            if key.modifiers.contains(event::KeyModifiers::CONTROL) =>
+                        {
                             app.should_quit = true;
                         }
                         KeyCode::Char(c) => {
@@ -784,10 +833,10 @@ async fn run_app(
 
         if app.pending {
             app.tick += 1;
-            if let Some(Message::Pending(_)) = app.messages.last() {
-                if let Some(last) = app.messages.last_mut() {
-                    *last = Message::Pending(app.tick);
-                }
+            if let Some(Message::Pending(_)) = app.messages.last()
+                && let Some(last) = app.messages.last_mut()
+            {
+                *last = Message::Pending(app.tick);
             }
         }
 
@@ -825,8 +874,7 @@ fn handle_command(
             });
         }
         Command::ListThreads => {
-            app.messages
-                .push(Message::User("/listThreads".to_string()));
+            app.messages.push(Message::User("/listThreads".to_string()));
             app.messages.push(Message::Pending(0));
             app.pending = true;
             app.auto_scroll = true;
@@ -856,8 +904,7 @@ fn handle_command(
             });
         }
         Command::NewThread => {
-            app.messages
-                .push(Message::User("/newThread".to_string()));
+            app.messages.push(Message::User("/newThread".to_string()));
             app.messages.push(Message::Pending(0));
             app.pending = true;
             app.auto_scroll = true;
@@ -886,8 +933,7 @@ fn handle_command(
             });
         }
         Command::Handoff(goal) => {
-            app.messages
-                .push(Message::User(format!("/handoff {goal}")));
+            app.messages.push(Message::User(format!("/handoff {goal}")));
             app.messages.push(Message::Pending(0));
             app.pending = true;
             app.auto_scroll = true;
@@ -944,10 +990,7 @@ fn ui(f: &mut Frame, app: &mut App) {
                 ]));
             }
             Message::System(text) => {
-                lines.push(Line::styled(
-                    text.clone(),
-                    Style::default().fg(Color::Cyan),
-                ));
+                lines.push(Line::styled(text.clone(), Style::default().fg(Color::Cyan)));
             }
             Message::Agent(md) => {
                 for line in &md.lines {

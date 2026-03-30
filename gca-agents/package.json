@@ -10,6 +10,7 @@
     "shelljs": "^0.10.0"
   },
   "devDependencies": {
+    "@biomejs/biome": "^2.4.9",
     "@golemcloud/golem-ts-typegen": "file:/home/vigoo/projects/golem/sdks/ts/packages/golem-ts-typegen",
     "@rollup/plugin-alias": "^5.1.1",
     "@rollup/plugin-commonjs": "^28.0.6",
